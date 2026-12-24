@@ -128,7 +128,7 @@ def summarize(tasks, record, local):
     return stats
 
 
-async def trial(q, local, record, fetch, metrics):
+async def trial(q, local, record, fetch, metrics, *, admission=None):
     class Observer(q.QueueManager):
         async def iter_response(self, task):
             chunks = []
@@ -141,9 +141,14 @@ async def trial(q, local, record, fetch, metrics):
         pass
 
     limited = record["policy"] == "bypass_one"
-    record["engine_policy"] = "text_bypass" if limited else record["policy"]
+    record["engine_policy"] = "text_bypass" if limited or admission else record["policy"]
     os.environ["PROXY_READY_RELEASE_POLICY"] = record["engine_policy"]
-    manager = Limited() if limited else Observer()
+    if admission:
+        class Controlled(admission, Observer):
+            pass
+        manager = Controlled()
+    else:
+        manager = Limited() if limited else Observer()
     tasks = [hol.make_task(q.ProxyTask, record["rid"] + i, "text" if i else "kvcache",
                            local["kid"]) for i in range(record["count"] + 1)]
     record["traces"] = [t.trace for t in tasks]
