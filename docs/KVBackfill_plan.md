@@ -132,3 +132,10 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 - ordered_held_ms 是 B 准备完成至放行与 A 等待 ACK 的重叠。bypass_early_forward 和 bypass_early_content 分别统计 ACK 前 B 开始转发和收到首个非空生成片段的组数。仅提前转发不能证明 GPU 已执行。
 - 差值取同轮 text_bypass 减 ordered 的中位数。A、B 从各自入队计至非空生成片段（含 reasoning），A_end 计至转发结束。另查 ready 到 forward 的门控等待。每组核对 ACK 和 vLLM 两次 TTFT 计数。缓存指标为双请求合计，不能据此认定 A 的缓存层级或 B 全量重算。
 - 原有 `python3 scripts/kvbackfill_probe.py` 五项通过。临时模拟后端跑通 18 组，真实服务器数据待测。此步骤不引入公共 API、配置或运行路径变更。
+
+## 队头阻塞实测与边界实验 · 2026-12-24
+
+- [x] 服务器反馈 experiment_artifacts/hol-cjow72a9/pairs.jsonl，脚本对应 8ac8cbf 分支版本，运行时 HEAD 未独立核实。除顺序对照外，ordered 8/8 有阻塞，等待与 ACK 的重叠均值 99.875 ms。text_bypass 8/8 在 ACK 前收到 B 的有效内容。配对首内容差值中位数 B −178.5 ms、A +7 ms。实际入队间隔 2–3、39–55 ms。保留 ACK 376 ms 样本。两请求合计外部命中均为 2048，未分请求。未证明 A 有稳定损失或 SLO 违约。
+- [x] [受控负载脚本](../scripts/kvbackfill_sweep.py) 9b7ea62。原五项检查通过。临时模拟后端验证两模式 76 组 240 请求，另测无缓存明细分支。无生产代码、公共接口或部署配置变更。
+- [ ] 在同一空闲实验栈、原有标定环境运行 `python3 -u scripts/kvbackfill_sweep.py`。固定 A，B 真实查询同一 KDN 文档后仅在实验进程替换为合成正文，使用随机前缀并记录标签。按完整 chat 输入 128/512/1024/2048/3072 tokens 定长并复核 usage。两策略各一组预热，再各四轮，2 ms 目标间隔，准备并发 2。会写入测试缓存，可能淘汰旧键。输出 experiment_artifacts/sweep-*/trials.jsonl。缓存明细缺失记未知，不能用组计数直接认定 B 无缓存。每轮检查实际间隔、A 缓存、ACK、A 从 ready 至转发的等待及其中的门控等待，区分首块和非空内容。pending 为 A 就绪时已绕行且首块时间晚于该时刻的 B 数量。
+- [ ] 检查长度结果后选固定输入长度，使用同一脚本的 --burst-tokens 参数测试 1/2/4/8 个连续文本，准备并发 8。仅在同一模式内比较策略。记录实际绕行个数。两模式均为机制诊断，不推断自然 IWS 比例。
