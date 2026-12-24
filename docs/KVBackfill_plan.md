@@ -251,8 +251,25 @@ KVBackfill 放行 40 次，因 A 的预计截止时间拒绝 35 次。对比固�
 ### KVBackfill V2 预计达标收益试验
 
 - [x] aa73356 在原受控脚本中增加 --benefit，保留默认五策略。0f64792 增加 CPU 测试。运行 python3 test/test_kvbackfill_pilot.py 共 13 项、python3 scripts/kvbackfill_probe.py 共 5 项通过。临时模拟后端六策略 150 组 696 请求、原五策略 105 组 485 请求均跑通。未改变在线 Proxy 或 IWS。
-- [ ] 在同一空闲实验容器执行 `python3 -u scripts/kvbackfill_pilot.py experiment_artifacts/sweep-ey5qhtd_ --ms 500 --benefit`。加入 kvbackfill_v2 后六轮轮换，每策略 24 A、90 B。保留异常及 TIMING 行，不用旧五轮结果代替本轮基线。
+- [x] 在同一空闲实验容器执行 `python3 -u scripts/kvbackfill_pilot.py experiment_artifacts/sweep-ey5qhtd_ --ms 500 --benefit`。加入 kvbackfill_v2 后六轮轮换，每策略 24 A、90 B。保留异常及 TIMING 行，不用旧五轮结果代替本轮基线。
 
 V2 沿用 V1 对 A 和 B 的截止时间判断。令 J 为历史 ordered 中 A 从 ready 至首块的 P75 与出队间隔的较大值，k 为 B 前面已准备、未放行的文本数。预计等待首内容时刻为 t+max(R,W)+J+k·g+C，立即放行时为 t+W+C。只有立即放行预计按时、按序预计超时且 A 仍预计按时才考虑回填。前序已就绪文本的预计额外等待为 max(0,W+g−R)。如导致其中原本按时的请求预计超时，则暂缓。按准备序号扫描，跳过等待也可达标的候选，每次刷新最多放行一个。估计不包含未就绪文本的未来工作量，仅用于单 KV 队头、同长文本开发试验。
 
 DECISIONS 是判断事件数。ADMITTED_ON_TIME 记录获准提前执行的文本实际达标数，无法观测同一请求未提前执行时的结果，不能视为实际挽救数。正式比较看同轮总体、分类达标率和尾延迟。
+
+### V2 同轮实测 · 500 ms
+
+用户回传 pilot-1f6l0yhn 汇总。每策略 24 个 A、90 个 B，6 轮，六策略最大准备前等待均为 1 ms，首个文本入队间隔最大 3–4 ms。A 首内容 P95 单位 ms。
+
+| 策略 | A 达标 | B 达标 | 总达标 / 114 | A P95 |
+|---|---:|---:|---:|---:|
+| ordered | 24 | 43 | 67 | 314 |
+| text_bypass | 12 | 71 | 83 | 865 |
+| bypass_one | 24 | 54 | 78 | 351 |
+| bypass_two | 24 | 55 | 79 | 410 |
+| kvbackfill | 24 | 55 | 79 | 480 |
+| kvbackfill_v2 | 23 | 53 | 76 | 396 |
+
+V2 放行的 29 个文本均按时，其他 61 个中有 24 个按时。V2 比固定两次少达标 1 个 A、2 个 B。A 的 P95 低于固定两次仍有 1 个违约，24 个样本的最近秩 P95 是第 23 个值。V1 与固定两次达标数相同，V1 的 A P95 高 70 ms。当前结果不支持动态算法在该场景优于固定两次。
+
+历史参数 P/H/G/C/J=205/128/104/104/124 ms。若决策时仍在预计准备窗口、没有在途任务，前两名已就绪文本按序预计于 A 入队后 433/537 ms 收到内容。需检查实际 ordered 中相应位置的时延及 V2 各档达标数，不能由提前放行达标数推断净收益。先做离线诊断。
