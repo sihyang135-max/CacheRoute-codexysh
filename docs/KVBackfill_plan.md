@@ -2,6 +2,8 @@
 
 目标是在 CacheRoute Proxy 中验证 SLO 感知的请求回填能否提高首 Token 按时返回率。2027 年 1 月 7 日前准备可投稿版本，NNICE 2027 的 1 月 8 日新稿截止时间待会务确认。
 
+[直接跳到 12 月 25 日开工计划](#2026-12-25-开工计划)
+
 ## 版本与范围
 
 - 开发仓库 `sihyang135-max/CacheRoute-codexysh`，分支 `experiment/kvbackfill-20261224`。
@@ -321,3 +323,70 @@ V1 的平均回填数随长度从 3 降至 1，V2 为 1、2、1、1。动态行�
 1024 档三策略每轮恰有两个文本达标。V1 每轮放行两个，A 有 501、513、504 ms 三次超时。V2 放行后续候选，未增加达标数。2048 档三策略每轮仅放行序号 2，只有该文本达标。A 在阈值附近的波动决定排名。保持实际放行顺序，将这批观测离线按 520 ms 重计，两档三策略分别均为 18/30、12/30。此为阈值敏感性检查，不能代替改时限后的重跑。现有日志不足以判定预测误差来源。保留 500 ms 作为本轮口径。
 
 下一步用同一组四种长度变换到达顺序，逐候选应用对应长度的成本，比较同一批请求的总达标数与分类损失。现有等长脚本的单一时间估计不能直接用于混合候选。
+
+## 2026-12-25 开工计划
+
+**当天要回答的问题**　同一批四个文本长短不一时，按请求估计成本并选择回填对象，能否让更多请求在 500 ms 内返回首个有效内容，同时保护 KV 请求 A？当天交付可复现的混合负载预实验和一份决定下一步的对比表。
+
+**起点**　实验分支 experiment/kvbackfill-20261224，前夜记录 472abc3。等长组 Bypass-1 达标 83/120，V1、V2 各 81/120。1024 档 V1 多放一个，没有增加文本达标数，反而少达标 3 个 A。2048 档三者都放行 B1，A 时延接近阈值。保留这些结果，不按赢家调整时限。
+
+### 1. 上午先确认环境与历史资料
+
+**服务器宿主机**　先看分支、工作区、挂载和容器状态。若分支正确且无未提交源码改动，再快进。保留所有历史目录，不执行 reset、清库或重建容器。
+
+```bash
+cd /llm-stack/workspace_ysh/CacheRoute-KVBackfill
+git status --short --branch
+git rev-parse HEAD
+sudo docker ps -a --filter name=kvbackfill-ysh
+sudo docker inspect kvbackfill-ysh --format '{{range .Mounts}}{{println .Source .Destination}}{{end}}'
+```
+
+```bash
+git pull --ff-only origin experiment/kvbackfill-20261224
+git rev-parse HEAD
+sha256sum scripts/kvbackfill_{lengths,pilot,sweep}.py
+sudo docker exec -it kvbackfill-ysh bash
+```
+
+**容器内**　新终端先恢复环境，核对三份代码摘要。检查端口和模型，先运行只读检查。若服务不在，核对 /tmp/kvbackfill-runtime 和 /tmp/kvbackfill-logs，仅恢复缺失服务。
+
+```bash
+cd /workspace/llm-stack/CacheRoute
+source env/docker/cu130/scripts/activate_v1.sh
+export CUDA_VISIBLE_DEVICES=0 TENSOR_PARALLEL_SIZE=1
+export MODEL_DIR=/workspace/llm-stack/models/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B
+export SERVED_MODEL_NAME=deepseek-7b GPU_MEMORY_UTILIZATION=0.80
+export MAX_MODEL_LEN=4096 MAX_NUM_SEQS=8 LMCACHE_L1_SIZE_GB=8
+export KVBACKFILL_AUDIT_DIR="$PWD/experiment_artifacts/iws-audit-3ppgc5sy"
+sha256sum scripts/kvbackfill_{lengths,pilot,sweep}.py
+ss -lntp | grep -E ':(6379|5555|8080|8000|7001|7002|9101|8001|8002|9001|9002)\b'
+curl -fsS --max-time 5 http://127.0.0.1:8000/v1/models
+python3 scripts/kvbackfill_lengths.py experiment_artifacts/sweep-ey5qhtd_ --ms 500 --check
+ls -dt experiment_artifacts/lengths-*/ | head -3
+```
+
+先回传 HEAD、HISTORY、PROFILE 和最近一次 lengths 目录。读取该目录 config.json，核对所用历史路径及参数。保留 sweep-ey5qhtd_、pilot-1f6l0yhn、所有 lengths-* 和原标定目录。--check 不发 GPU 请求。旧长度预实验的四档参数一致后固定来源，避免自动选择到其他目录。
+
+### 2. 上午开发与验证
+
+由 GPT 负责改代码、测试、提交并给出服务器运行命令。用户负责在实验室服务器执行并反馈精简结果。
+
+- [ ] 先读 scripts/kvbackfill_lengths.py 的历史估计、kvbackfill_sweep.py 的请求构造与 usage 校验、kvbackfill_pilot.py 的 decide、benefit_decision 和 controller，以及 proxy/queue/manager.py 的放行与转发逻辑。
+- [ ] 新增实验入口 scripts/kvbackfill_mixed.py（待实现），按 B1–B4 各自的完整聊天输入定长。逐请求写入长度、知识长度代理、前缀标签和序号，使用 usage 核对。保留等长实验和原有基线行为。
+- [ ] V1 保持最早就绪序号优先，按已放行请求各自的门控剩余耗时累计，再评估候选自身耗时。V2 对按序等待、候选提前执行、受影响的前序文本分别使用各自的成本。将同长度公式中的 k×g 改为逐项求和。若当前长候选不满足条件，继续检查是否有可行短候选；只对全局不可行的情况停止扫描。不得使用未来实测值。明确记录这一处扫描逻辑调整。
+- [ ] CPU 回归运行 python3 test/test_kvbackfill_pilot.py 和 python3 scripts/kvbackfill_probe.py。补测长在前短在后、反向顺序、等长退化、缺少估计、无候选、A 就绪恢复及无重复转发。跑模拟后端后提交。保持 7B 单卡，暂不增加 V3，不动 IWS、Scheduler、KDN 或推理后端。
+
+### 3. 下午做混合负载预实验
+
+- [ ] 先以长在前和短在前各一组做冒烟测试，核对 A 的真实注入 ACK、B 输入长度、实际入队和准备顺序、预测与实际放行对象。确认服务空闲。冒烟与预热不进统计。
+- [ ] 固定一个原有 56 MiB 的 A，目标间隔 2 ms 后连续提交四个 B。B 为四条独立请求，各自输入 128、512、1024、2048 tokens，总计 3712。四种长度仅有 24 个排列，首轮覆盖全部排列，每个排列都运行全部六种策略，按固定种子打乱排列并轮换策略位置。共 144 个测量组、720 个请求，每策略 24 A 和 96 B。首轮每个排列仅测一次，仅作筛查，正式结论需独立重复。
+- [ ] 六策略为 ordered、text_bypass、bypass_one、bypass_two、kvbackfill、kvbackfill_v2。固定 500 ms、模型、缓存配置、输出上限和线程配置。各组使用独立前缀并记录标签，检查实际缓存、初态和到达偏差，不将命中归属未知解释为零命中。
+- [ ] 保存版本、配置、原始 traces、决策记录和 CSV。终端保留进度、错误、输出目录及六行汇总。按各请求 Proxy 入队至首次有效内容计算，失败与超时计未达标，整组缺失单独报告。首块只用于门控。成对比较同一排列，记录 B 顺序、候选、实际转发、A/B 分别达标数、总体达标数、A P95 和每档文本达标数。
+
+### 4. 晚上做决策
+
+1. 先比较 V1/V2 与 Bypass-1、Bypass-2。按相同排列统计多达标、少达标、持平的组数。再与 Text-bypass 比较保护 A 的收益和对 B 的代价。不能将每个排列下事后最优的策略当成固定基线。
+2. 若动态策略有净收益，定位收益出现的顺序和条件，安排独立重复，并补一个最短就绪文本优先的简单对照，区分排序收益与 SLO 判断收益。若只改善分类时延，按权衡报告。若固定策略仍相当或更优，先复核预测误差和时序，不继续堆叠规则。
+3. 将结果、限制和下一步写回本文件。同步整理一张研究动机图和论文方法提纲。1 月 7 日仍为内部交稿目标，会议截稿日期另行确认。
+
