@@ -197,4 +197,21 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 
 ### 三策略离线首内容时限分析
 
-服务器目录 experiment_artifacts/sweep-ey5qhtd_，反馈 75 行、各策略 25 行，具备 proxy_enqueue_ms 和 first_content_ms。脚本 46b9470 只读原始记录。在仓库根目录运行 `python3 scripts/kvbackfill_slo.py experiment_artifacts/sweep-ey5qhtd_ --csv /tmp/kvbackfill-slo-ey5qhtd.csv`，输出路径须未占用。剔除 rep=0 后每策略 A 24、B 90。以首次非空生成片段减 Proxy 入队计算，等于时限算达标，缺失首内容及可识别请求失败计违约，整组错误或缺行终止核查。CSV 分 1/2/4/8 条文本及逐请求合并统计。200 至 1200 ms 八档为探索性敏感性分析，非正式 SLO。模拟 75 组验证通过，服务器真实结果待回传。正式时限须在独立评估前固定，禁止按策略胜负挑选。
+服务器目录 experiment_artifacts/sweep-ey5qhtd_，反馈 75 行、各策略 25 行，具备 proxy_enqueue_ms 和 first_content_ms。脚本 46b9470 只读原始记录。在仓库根目录运行 `python3 scripts/kvbackfill_slo.py experiment_artifacts/sweep-ey5qhtd_ --csv /tmp/kvbackfill-slo-ey5qhtd.csv`，输出路径须未占用。剔除 rep=0 后每策略 A 24、B 90。以首次非空生成片段减 Proxy 入队计算，等于时限算达标，缺失首内容及可识别请求失败计违约，整组错误或缺行终止核查。CSV 分 1/2/4/8 条文本及逐请求合并统计。200 至 1200 ms 八档为探索性敏感性分析，非正式 SLO。模拟 75 组验证通过，服务器汇总见下。正式时限须在独立评估前固定，禁止按策略胜负挑选。
+
+### 512-token 突发负载的离线结果 · 2026-12-24
+
+服务器反馈 CSV 路径 /tmp/kvbackfill-slo-20261224-133028.csv。以下按用户回传的控制台输出记录，未单独读取 CSV。排除 3 组预热，342 个请求中未报告缺失或失败。表内为 A/24、B/90、合计/114 的达标个数。
+
+| 时限 ms | ordered | text_bypass | bypass_one |
+|---:|---:|---:|---:|
+| 200 | 0, 0, 0 | 0, 23, 23 | 0, 24, 24 |
+| 300 | 5, 0, 5 | 1, 40, 41 | 1, 24, 25 |
+| 400 | 24, 24, 48 | 11, 56, 67 | 24, 32, 56 |
+| 500 | 24, 43, 67 | 12, 68, 80 | 24, 54, 78 |
+| 600 | 24, 57, 81 | 17, 76, 93 | 24, 66, 90 |
+| 800 | 24, 79, 103 | 17, 90, 107 | 24, 80, 104 |
+| 1000 | 24, 90, 114 | 24, 90, 114 | 24, 90, 114 |
+| 1200 | 24, 90, 114 | 24, 90, 114 | 24, 90, 114 |
+
+按 ordered、text_bypass、bypass_one 顺序，A 首内容 P95 为 323、873、351 ms，B 为 916、718、870 ms，总体为 871、854、859 ms。300–800 ms 已测各档总体达标数均以 text_bypass 最高。500 ms 时相较 bypass_one，text_bypass 多达标 14 个 B、少达标 12 个 A，净增 2 个。该差距仅作描述，未检验显著性。若目标保持总体达标率最大化，保护 A 不能单独证明整体提升。正式实验同时报告分类型指标和各突发档位。下一步在相同条件下检查固定上限 2 能否保留更多 B 的达标机会，以及是否需要按剩余预算调整次数。正式时限及成功标准在新测试前冻结。
