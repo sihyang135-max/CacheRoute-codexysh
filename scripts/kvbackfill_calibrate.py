@@ -1,6 +1,6 @@
 """Single-engine cold-prefix TTFT diagnostic. No updates to Proxy or Redis config.
 Run in an idle vLLM instance. Unique prompts may evict cached test data.
-Default: smoke only. --full: repeat and fit verified cells, with held-out lengths.
+Default: smoke only. --single: fit only the B=1 slice used by IWS. --full: repeat and fit verified cells, with held-out lengths.
 """
 import argparse
 import json
@@ -56,7 +56,9 @@ def metrics():
 
 
 def verified(d, b, length):
-    return (d["steps"] == 1 and d["tokens"] == b * length and d["n"] == b
+    # This stack counts prompt + one generated token per sequence in iteration_tokens_total.
+    # sample() independently checks both usage counts before verifying the step.
+    return (d["steps"] == 1 and d["tokens"] == b * (length + 1) and d["n"] == b
             and d["hits"] == d["cached"] == 0 and d["seconds"] > 0)
 
 
@@ -84,7 +86,7 @@ def save(path, obj):
     path.write_text(json.dumps(obj, indent=2, allow_nan=False)+"\n")
 
 
-def fit(out, cells):
+def fit(out, cells, single=False):
     # Only include cells with at least five verified repetitions.
     med = {k: statistics.median(v) for k, v in cells.items() if len(v) >= 5}
     table = dict(ttft_unit="ms", lengths=TRAIN, rows=[
@@ -92,21 +94,34 @@ def fit(out, cells):
     file = out/"ttft_benchmark_table.json"
     save(file, table)
     x = [[b*l, l, b, 1] for b,l in med if l in TRAIN]
-    if len(x)<4 or np.linalg.matrix_rank(x)<4 or any((1,l) not in med for l in TRAIN+VALID):
+    if any((1,l) not in med for l in TRAIN+VALID):
+        raise RuntimeError("Incomplete B=1 coverage; inspect raw.jsonl. No fit saved.")
+    if not single and (len(x)<4 or np.linalg.matrix_rank(x)<4):
         raise RuntimeError("Insufficient verified data; no four-term fit. Keep raw.jsonl.")
-    reg = TTFTFourTermRegressor()
-    reg.load_from_json(file)
-    reg.fit()
-    coeff = reg.get_coefficients()
+    if single:
+        # Only a+b and c+d are identifiable at B=1. Do not export as a 4-term model.
+        slope, offset = np.linalg.lstsq(
+            [[l, 1] for l in TRAIN], [med[1,l]/1000 for l in TRAIN], rcond=None)[0]
+        coeff = dict(a=0., b=float(slope), c=0., d=float(offset))
+    else:
+        reg = TTFTFourTermRegressor()
+        reg.load_from_json(file)
+        reg.fit()
+        coeff = reg.get_coefficients()
     checks = []
     for (b,l), value in sorted(med.items()):
-        raw = 1000*reg.predict(b,l)
+        raw = 1000*(max(0., slope*l+offset) if single else reg.predict(b,l))
         pred = 1000*queue_predictor(length=l, bs=b, coeffs=coeff)
         checks.append(dict(b=b, length=l, held_out=l in VALID, measured_ms=value,
                            fit_ms=raw, proxy_ms=pred, absolute_error_ms=abs(pred-value)))
     save(out/"validation.json", checks)
-    reg.save_coefficients_json(out/"candidate.json")
-    print("candidate only, seconds:", coeff)
+    if single:
+        result = dict(batch_size=1, slope_s_per_token=float(slope), intercept_s=float(offset))
+        save(out/"single_candidate.json", result)
+        print("B=1 only:", result)
+    else:
+        reg.save_coefficients_json(out/"candidate.json")
+        print("candidate only, seconds:", coeff)
     for row in checks:
         if row["b"] == 1:
             print(row)
@@ -114,7 +129,9 @@ def fit(out, cells):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--full", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--full", action="store_true")
+    mode.add_argument("--single", action="store_true", help="B=1 smoke, sampling and held-out validation")
     parser.add_argument("--model", default="deepseek-7b")
     args = parser.parse_args()
     out = Path(tempfile.mkdtemp(prefix="kvcal-", dir="/tmp"))
@@ -128,10 +145,13 @@ def main():
     smoke = [(1, 128), (1, 1078), (2, 512), (4, 512), (8, 512)]
     # One prefill step cannot exceed the launcher's 16384-token budget.
     grid = [(b,l) for b in BATCHES for l in TRAIN+VALID if b*l<=16384]
+    if args.single:
+        smoke = [p for p in smoke if p[0]==1]
+        grid = [p for p in grid if p[0]==1]
     cells = {}
     with (out/"raw.jsonl").open("w") as log:
         for stage in ("warmup","smoke","full"):
-            if stage=="full" and not args.full:
+            if stage=="full" and not (args.full or args.single):
                 break
             todo = {"warmup":[(1,512)], "smoke":smoke, "full":grid*5}[stage]
             if stage=="full":
@@ -151,8 +171,8 @@ def main():
                 print("SMOKE verified", passed, "/", len(smoke))
                 if passed != len(smoke):
                     raise SystemExit("Check delta fields before full sampling; no config changed.")
-    if args.full:
-        fit(out,cells)
+    if args.full or args.single:
+        fit(out, cells, single=args.single)
 
 
 if __name__ == "__main__":
