@@ -19,10 +19,10 @@ import kvbackfill_sweep as sweep
 POLICIES = (*slo.POLICIES, "bypass_two", "kvbackfill")
 
 
-def fit(source, kid):
+def fit(source, kid, *, benefit=False):
     """Freeze estimates from completed historical observations before starting."""
     slo.load(source)
-    prep, post, gate, content = [], [], [], []
+    prep, post, gate, content, ordered_gate = [], [], [], [], []
     for line in source.read_text().splitlines():
         r = json.loads(line)
         if not r["rep"]:
@@ -31,6 +31,7 @@ def fit(source, kid):
             raise ValueError("Expected the same document and complete historical samples")
         x, *ys = r["traces"]
         if r["policy"] == "ordered":
+            ordered_gate.append(x["first_token_ms"] - x["ready_enqueue_ms"])
             post.append(x["first_content_ms"] - x["kv_ack_end_ms"])
         prep.append(x["kv_ack_end_ms"] - x["proxy_enqueue_ms"])
         for y in ys:
@@ -41,6 +42,8 @@ def fit(source, kid):
         raise ValueError("Missing historical observations")
     profile = dict(prep=slo.quantiles(prep)[0], post=slo.quantiles(post)[2],
                    gate=slo.quantiles(gate)[1], content=slo.quantiles(content)[1])
+    if benefit:
+        profile["ordered_gate"] = slo.quantiles(ordered_gate)[1]
     if min(profile.values()) <= 0 or profile["content"] < profile["gate"]:
         raise ValueError(f"Invalid historical timings: {profile}")
     return profile
@@ -75,6 +78,38 @@ def decide(now, a, b, previous, model, deadline, interval):
                 pending_ms=cursor-now, slack_A_ms=slack_a, slack_B_ms=slack_b)
 
 
+def benefit_decision(now, a, b, previous, ahead, model, deadline, interval):
+    """Compare release now with waiting behind A and earlier ready texts.
+
+    Count only prepared, unreleased predecessors. Missing earlier candidates
+    may delay ordered service further. Do not read future completion times.
+    """
+    result = decide(now, a, b, previous, model, deadline, interval)
+    if not result["allow"]:
+        return result
+    if not model.get("ordered_gate"):
+        return dict(result, allow=False, reason="unknown")
+    step = max(model["gate"], interval)
+    first_after_a = (now + max(result["remaining_ms"], result["pending_ms"])
+                     + max(model["ordered_gate"], interval) + model["content"])
+    wait_finish = first_after_a + len(ahead) * step
+    slack_wait = b["proxy_enqueue_ms"] + deadline - wait_finish
+    result.update(wait_slack_B_ms=slack_wait, ahead=len(ahead),
+                  predicted_wait_ms=wait_finish - b["proxy_enqueue_ms"],
+                  predicted_now_ms=deadline - result["slack_B_ms"])
+    if slack_wait >= 0:
+        return dict(result, allow=False, reason="on_time_if_wait")
+    # A rescue should not turn an earlier ready text from on-time to late.
+    shift = max(0, result["pending_ms"] + step - result["remaining_ms"])
+    for rank, prior in enumerate(ahead):
+        if prior.get("proxy_enqueue_ms") is None:
+            return dict(result, allow=False, reason="unknown")
+        slack = prior["proxy_enqueue_ms"] + deadline - (first_after_a + rank * step)
+        if 0 <= slack < shift:
+            return dict(result, allow=False, reason="displaces_text")
+    return dict(result, reason="predicted_rescue")
+
+
 def controller(row, model, deadline):
     """One manager per group, one KV head. All state is local to the group."""
     class Admission:
@@ -89,6 +124,31 @@ def controller(row, model, deadline):
                 self.head = task
             await super().enqueue_prepare(task)
 
+        async def _benefit_flush(self, instance_id, head, buf, now):
+            ahead = []
+            for seq in sorted(buf):
+                task = buf[seq]
+                if (self.head.trace.get("injection_mode") != "kvcache"
+                        or task.trace.get("injection_mode") != "text"):
+                    decision = dict(allow=False, reason="unexpected_path")
+                elif sum("forward_end_ms" not in y for y in self.prior) >= self._ready_concurrency_per_instance - 1:
+                    decision = dict(allow=False, reason="reserve_worker")
+                else:
+                    decision = benefit_decision(
+                        now, self.head.trace, task.trace, self.prior, ahead, model,
+                        deadline, round(1000 * self._READY_DEQUEUE_INTERVAL_S))
+                row["decisions"].append(dict(at=now, seq=seq, prior=len(self.prior), **decision))
+                if decision["allow"]:
+                    # The stock flush always takes the earliest text. Reuse its
+                    # actual release path for the chosen later candidate instead.
+                    await self._release_prepared_task_to_ready(
+                        instance_id=instance_id, q=self._qmap.get(instance_id),
+                        buf=buf, seq=seq, task=task, bypass=True, blocked_seq=head)
+                    return
+                if decision["reason"] not in ("on_time_if_wait", "text_deadline"):
+                    return
+                ahead.append(task.trace)
+
         async def _flush_prepared_to_ready(self, instance_id):
             # The original per-instance flush lock is already held.
             head = self._instance_next_ready_release_seq[instance_id]
@@ -96,6 +156,8 @@ def controller(row, model, deadline):
             if head == self.head.prepare_seq and head not in buf and buf:
                 candidate = buf[min(buf)]
                 now = time.time_ns() // 1000000
+                if row["policy"] == "kvbackfill_v2":
+                    return await self._benefit_flush(instance_id, head, buf, now)
                 if row["policy"] == "bypass_two":
                     decision = dict(allow=len(self.prior) < 2, reason="fixed_two")
                 elif (candidate.trace.get("injection_mode") != "text"
@@ -119,8 +181,8 @@ def controller(row, model, deadline):
     return Admission
 
 
-def report(rows, deadline):
-    for policy in POLICIES:
+def report(rows, deadline, policies=POLICIES):
+    for policy in policies:
         selected = [r for r in rows if r["rep"] and r["policy"] == policy]
         for n in (*slo.COUNTS, 0):
             batch = [r for r in selected if not n or r["count"] == n]
@@ -132,8 +194,17 @@ def report(rows, deadline):
             print("CELL" if n else "TOTAL", policy, n or "pooled", "A", rate(a), "B", rate(b),
                   "all", rate(a+b), "A_p95_ms", slo.quantiles(a)[3],
                   "passed_A", dict(Counter(r["stats"]["passed_A"] for r in batch)))
-        if policy == "kvbackfill":
-            print("DECISIONS", dict(Counter(d["reason"] for r in selected for d in r["decisions"])))
+        if policy in ("kvbackfill", "kvbackfill_v2"):
+            events = [d for r in selected for d in r["decisions"]]
+            print("DECISIONS", policy, dict(Counter(d["reason"] for d in events)))
+            if policy == "kvbackfill_v2":
+                admitted = [slo.latency(y) for r in selected for y in r["traces"][1:]
+                            if y.get("ready_release_blocked_seq") == r["traces"][0]["prepare_seq"]]
+                print("ADMITTED_ON_TIME", rate(admitted) if admitted else "0/0")
+        starts = [r["traces"][0] for r in selected]
+        print("TIMING", policy, "max_prepare_wait_ms",
+              max(x["prepare_start_ms"] - x["proxy_enqueue_ms"] for x in starts),
+              "max_gap_ms", max(r["stats"]["gap"] for r in selected))
 
 
 async def main(args):
@@ -141,7 +212,9 @@ async def main(args):
     local = json.loads((Path(os.environ["KVBACKFILL_AUDIT_DIR"]) / "local.json").read_text())
     if (local["blocks"], local["payload_bytes"]) != (4, 56 * 1024**2):
         raise ValueError("Expected audited 56 MiB document")
-    profile = fit(source, local["kid"])
+    benefit = getattr(args, "benefit", False)
+    policies = (*POLICIES, "kvbackfill_v2") if benefit else POLICIES
+    profile = fit(source, local["kid"], benefit=benefit)
     print("PROFILE_MS", profile, "SLO_MS", args.ms)
     if args.check:
         return
@@ -152,19 +225,19 @@ async def main(args):
     folder = Path(tempfile.mkdtemp(prefix="pilot-", dir=sweep.hol.ROOT / "experiment_artifacts"))
     print("OUTPUT", folder)
     (folder / "config.json").write_text(json.dumps(dict(history=str(source.resolve()),
-        profile=profile, deadline_ms=args.ms, seed=42, policies=POLICIES), indent=2))
+        profile=profile, deadline_ms=args.ms, seed=42, policies=policies), indent=2))
     rows = []
     rng = random.Random(42)
-    for rep in range(6):
+    for rep in range(len(policies) + 1):
         counts = list(slo.COUNTS) if rep else [1]
         rng.shuffle(counts)
         for n in counts:
             # Each policy occupies each position once per burst size.
-            shift = (rep + slo.COUNTS.index(n)) % len(POLICIES)
-            for policy in POLICIES[shift:] + POLICIES[:shift]:
+            shift = (rep + slo.COUNTS.index(n)) % len(policies)
+            for policy in policies[shift:] + policies[:shift]:
                 row = dict(rep=rep, tokens=512, count=n, policy=policy, kid=local["kid"],
                            rid=9200000 + 10 * len(rows), tags=[], usage={}, decisions=[])
-                hook = controller(row, profile, args.ms) if policy in ("kvbackfill", "bypass_two") else None
+                hook = controller(row, profile, args.ms) if policy in ("kvbackfill", "kvbackfill_v2", "bypass_two") else None
                 try:
                     await sweep.trial(q, local, row, fetch, metrics, admission=hook)
                     if hook and row["stats"]["passed_A"] != sum(d["allow"] for d in row["decisions"]):
@@ -177,13 +250,14 @@ async def main(args):
                 finally:
                     with (folder / "trials.jsonl").open("a") as f:
                         print(json.dumps(row, default=str), file=f)
-    report(rows, args.ms)
+    report(rows, args.ms, policies)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("history", type=Path)
     parser.add_argument("--ms", type=int, default=500)
+    parser.add_argument("--benefit", action="store_true", help="add V2 and run six balanced rotations")
     parser.add_argument("--check", action="store_true", help="validate history without GPU requests")
     args = parser.parse_args()
     if args.ms <= 0:
