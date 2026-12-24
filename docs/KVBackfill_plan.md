@@ -172,3 +172,10 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 将同实例同一受阻 prepare_seq 下已放行但未见首块的请求纳入后续决策。现有每次 flush 的局部计数会重置。先保持候选顺序不变。每次尝试增加 B 时，从当前时刻预测前序和 B 的首块返回时刻，计入剩余工作、出队节流和 worker 可用性，避免重复计入已完成的部分。估算 A 就绪后最早可转发时间，再叠加 A 转发至首内容耗时与安全余量。若超出 A 截止时间或缺少可靠估计则不放行。优先检验 B 按序预计超时而绕行可达标的情况。A 就绪后恢复按序放行。采用历史同部署样本估计，禁止将当次实测未来 ACK、首块或首内容用于决策。
 
 增加同一队头最多绕行一次的消融对照，结合长单条和短多条测试动态选择的必要性。正式实验前独立设定 SLO，记录全部请求按时率、两类按时率及 A 的尾延迟。保留原始失败和超时。该实验仅支持受控机制结论。
+
+### Bypass-1 先行对照
+
+脚本 6baf5a6 在实验进程内限制同实例的每个受阻准备序号最多被绕行一次，跨 flush 保留状态。底层仍用 text_bypass，记录 policy=bypass_one、engine_policy=text_bypass。passed_A 只统计直接越过 A 的次数，bypassed 还包含越过其他队头的次数。原 Proxy 部署不变。
+
+- [x] CPU 原五项检查通过。临时测试覆盖双实例各 120 种完成顺序和三策略模拟后端两模式共 168 组 534 个请求。
+- [ ] 在隔离空闲环境运行 `python3 -u scripts/kvbackfill_sweep.py --burst-tokens 512 --with-bypass-one`。三策略各预热一次，六轮遍历全部策略顺序。共 75 组 348 个请求。保留 trials.jsonl 和版本。先比较 bypass_one 相对 text_bypass 的 A_ready_wait、A、B_median，再对照 ordered。差值为左减右。该诊断未测 SLO，缓存明细缺失仍标未知。单 B 场景下两种绕行策略具有相同的放行规则。
