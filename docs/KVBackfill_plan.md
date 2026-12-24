@@ -194,3 +194,7 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 所有 24 个 Bypass-1 组均恰有一个 B 越过 A，A 就绪时该 B 均已收到首块。单 B 组规则相同，实际间隔最大 51 ms，其他档 2–4 ms。组缓存为 1024，逐请求归属未知。8 个 B 时相对 ordered，Bypass-1 的 A 首内容 +39.5 ms、B 组中位数 −40 ms。不能把上述差值加权推算总体收益或 SLO 满足率。
 
 后续先复用 trials.jsonl，按入队至首内容的逐请求时间探索不同截止时间下的达标数，分别列出 A、B 与总体。正式评估须独立预设时限。若需验证多放一个短请求的价值，直接对照相同负载下的固定上限 1 与 2，避免用 1 与全部绕行的差异推断动态策略必胜。
+
+### 三策略离线首内容时限分析
+
+服务器目录 experiment_artifacts/sweep-ey5qhtd_，反馈 75 行、各策略 25 行，具备 proxy_enqueue_ms 和 first_content_ms。脚本 46b9470 只读原始记录。在仓库根目录运行 `python3 scripts/kvbackfill_slo.py experiment_artifacts/sweep-ey5qhtd_ --csv /tmp/kvbackfill-slo-ey5qhtd.csv`，输出路径须未占用。剔除 rep=0 后每策略 A 24、B 90。以首次非空生成片段减 Proxy 入队计算，等于时限算达标，缺失首内容及可识别请求失败计违约，整组错误或缺行终止核查。CSV 分 1/2/4/8 条文本及逐请求合并统计。200 至 1200 ms 八档为探索性敏感性分析，非正式 SLO。模拟 75 组验证通过，服务器真实结果待回传。正式时限须在独立评估前固定，禁止按策略胜负挑选。
