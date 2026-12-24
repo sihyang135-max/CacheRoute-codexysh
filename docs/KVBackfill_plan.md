@@ -124,3 +124,11 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 即使更换分词长度，当前 B=1 冷加载估计中，设 W 为同实例 ready 等待，X 为非负传输耗时。max(W,X)−max(W,3) ≥ −3 ms。穷举总输入不超过 4096、模板 36、至少 1 个 256-token 块的 30195 个状态，KV 服务耗时减文本服务耗时再减 3 的最小值为 15 ms，限于已测范围仍为 15 ms。仅增加 W、提高带宽或去掉 100 ms 裕量无法使 KV 胜出。该结论不涵盖其他硬件、真实热缓存开销、文本额外阻塞或不同预测模型。禁止把 569 ms 默认带宽估计当作实测网络时间。
 
 下一步先用 default 验证完整调度路径的 KV ACK 和实际复用，明确区分 L1 与 L2。若只在指定路径能形成混合流量，则将其标为受控机制实验。正式评价前必须确认目标部署能自然产生足够多的混合请求，否则调整论文场景或停止这条实验线。不要为制造 KV 请求而调低估计成本。
+
+## 受控双请求验证 · 2026-12-24
+
+[脚本 376d7ce](../scripts/kvbackfill_hol.py) 在独立进程创建原版 QueueManager，每组使用新队列避免上组的链路预约残留。固定单实例、准备并发 2、ready 并发 8，跳过 Scheduler、在线 Proxy 入口及 IWS，沿用原有准备、放行、转发代码。仅限空闲的单卡 7B 实验栈。保留 KVBACKFILL_AUDIT_DIR 指向已测四块文档的目录，在已激活环境的仓库根目录运行 `python3 -u scripts/kvbackfill_hol.py`。会重写该文档的 Redis 缓存并预热前缀，不清库。使用同一文档及固定问题，1031/11 仅为预约长度代理。首轮顺序对照后，2 和 20 ms 两档各做四次交替策略对照，实际间隔看 gap。输出 experiment_artifacts/hol-*/pairs.jsonl，随结果另存 git rev-parse HEAD。
+
+- ordered_held_ms 是 B 准备完成至放行与 A 等待 ACK 的重叠。bypass_early_forward 和 bypass_early_content 分别统计 ACK 前 B 开始转发和收到首个非空生成片段的组数。仅提前转发不能证明 GPU 已执行。
+- 差值取同轮 text_bypass 减 ordered 的中位数。A、B 从各自入队计至非空生成片段（含 reasoning），A_end 计至转发结束。另查 ready 到 forward 的门控等待。每组核对 ACK 和 vLLM 两次 TTFT 计数。缓存指标为双请求合计，不能据此认定 A 的缓存层级或 B 全量重算。
+- 原有 `python3 scripts/kvbackfill_probe.py` 五项通过。临时模拟后端跑通 18 组，真实服务器数据待测。此步骤不引入公共 API、配置或运行路径变更。
