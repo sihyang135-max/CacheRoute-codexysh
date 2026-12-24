@@ -215,3 +215,13 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 | 1200 | 24, 90, 114 | 24, 90, 114 | 24, 90, 114 |
 
 按 ordered、text_bypass、bypass_one 顺序，A 首内容 P95 为 323、873、351 ms，B 为 916、718、870 ms，总体为 871、854、859 ms。300–800 ms 已测各档总体达标数均以 text_bypass 最高。500 ms 时相较 bypass_one，text_bypass 多达标 14 个 B、少达标 12 个 A，净增 2 个。该差距仅作描述，未检验显著性。若目标保持总体达标率最大化，保护 A 不能单独证明整体提升。正式实验同时报告分类型指标和各突发档位。下一步在相同条件下检查固定上限 2 能否保留更多 B 的达标机会，以及是否需要按剩余预算调整次数。正式时限及成功标准在新测试前冻结。
+
+### KVBackfill v1 受控算法试验
+
+- [x] 脚本 44a99de，队列实验入口 3dd0bf1，测试 1687259。仅在独立进程继承现有 QueueManager，单组单 KV 队头 A 和 1/2/4/8 个 512-token 文本。线上 Proxy、IWS 和各服务配置不变。三种原基线之外加入同一 KV 队头最多绕行两次的 bypass_two 及 kvbackfill。原始 ready_release_policy 表示底层 text_bypass，比较时用外层 policy 和 decisions。
+- [x] `python3 test/test_kvbackfill_pilot.py` 7 项和 `python3 scripts/kvbackfill_probe.py` 5 项通过。临时模拟后端 105 组 485 请求通过，原三策略回归 168 组 534 请求通过。模拟结果不能作性能证据。
+- [ ] 在原隔离容器和原标定环境运行 `python3 -u scripts/kvbackfill_pilot.py experiment_artifacts/sweep-ey5qhtd_ --ms 500`。追加 --check 只读检查历史。需要空闲服务，会预热和淘汰实验缓存。输出 experiment_artifacts/pilot-*/config.json 与 trials.jsonl。每种策略先预热一组，之后五轮轮换位置，每策略计 20 A 和 75 B。记录实际 HEAD 和输出目录。试验失败停止并保留异常行，不能以部分组汇报正式达标率。
+
+历史预测参数只取上一轮完整记录，去预热。P 为 A 入队到 ACK 的 P50，H 为 ordered 下 A 从 ACK 到首内容的 P90，G、C 分别为已绕行文本从转发到首块及首内容的 P75。分位数为首版工程选择，需独立验证。令 t 为决策时刻，R=max(0, P−A 已等待时间)，g=max(G, 20 ms 出队间隔)。W 按已绕行顺序累计未见首块的剩余门控时间，未转发计 g，转发中扣除已用时间，已见首块仅保留可能剩余的出队间隔。前序超出预测且未见首块时暂停新增绕行。若空闲 worker 预算不足，保留一个位置给 A。
+ 
+候选沿用最小准备序号，若 t+max(R,W+g)+H 不晚于 A 截止时间且 t+W+C 不晚于 B 截止时间则允许一次绕行。下次准备完成时重算，A 就绪即恢复原顺序。该规则以预测时限为准，无法保证实际按时。不使用当次未来完成时间。暂未加入候选收益排序、跨组在线更新或多 KV 头处理。500 ms 为开发诊断值。先核实绕行数和预测误差，再看总体与分类达标率，禁止根据本轮赢家倒选正式阈值。
