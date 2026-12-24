@@ -28,6 +28,14 @@ from .knowledge import (
 )
 
 logger = logging.getLogger("proxy.queue")
+_audit_profile = None
+if os.environ.get("KVBACKFILL_AUDIT_DIR"):
+    from proxy.metrics.kvbackfill_profile import AuditProfile
+    _audit_profile = AuditProfile(os.environ["KVBACKFILL_AUDIT_DIR"])
+    queue_predictor = _audit_profile.prefill
+    decode_tpot_predictor = _audit_profile.decode
+    predict_redis_pull_ms = _audit_profile.extra_ms
+    logger.info("[IWS] B=1 calibration loaded from %s", os.environ["KVBACKFILL_AUDIT_DIR"])
 _DOWNSTREAM_FAILED = ContractErrorDetail(code=OutcomeCode.FAILED, message="proxy downstream request failed")
 _EMPTY_STREAM = ContractErrorDetail(code=OutcomeCode.FAILED, message="proxy stream ended before first response")
 _REQUEST_CANCELLED = ContractErrorDetail(code=OutcomeCode.CANCELLED, message="proxy request cancelled")
@@ -50,8 +58,8 @@ class QueueManager:
     _READY_DEQUEUE_INTERVAL_S = 0.02
     _PREFILL_DECODE_TAIL_TOKENS = 1
     _KV_ALIGN_TOKENS = 256
-    _KV_MB_PER_TOKEN = 0.096
-    _KV_GB_PER_TOKEN = 0.0000381
+    _KV_MB_PER_TOKEN = _audit_profile.bytes_per_token / 1e6 if _audit_profile else 0.096
+    _KV_GB_PER_TOKEN = _audit_profile.bytes_per_token / 1e9 if _audit_profile else 0.0000381
     _KV_BW_UTIL = 0.825
 
     def __init__(self) -> None:
