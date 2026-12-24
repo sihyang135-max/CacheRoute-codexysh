@@ -178,4 +178,19 @@ python3 scripts/kvbackfill_feasibility.py experiment_artifacts/iws-audit-3ppgc5s
 脚本 6baf5a6 在实验进程内限制同实例的每个受阻准备序号最多被绕行一次，跨 flush 保留状态。底层仍用 text_bypass，记录 policy=bypass_one、engine_policy=text_bypass。passed_A 只统计直接越过 A 的次数，bypassed 还包含越过其他队头的次数。原 Proxy 部署不变。
 
 - [x] CPU 原五项检查通过。临时测试覆盖双实例各 120 种完成顺序和三策略模拟后端两模式共 168 组 534 个请求。
-- [ ] 在隔离空闲环境运行 `python3 -u scripts/kvbackfill_sweep.py --burst-tokens 512 --with-bypass-one`。三策略各预热一次，六轮遍历全部策略顺序。共 75 组 348 个请求。保留 trials.jsonl 和版本。先比较 bypass_one 相对 text_bypass 的 A_ready_wait、A、B_median，再对照 ordered。差值为左减右。该诊断未测 SLO，缓存明细缺失仍标未知。单 B 场景下两种绕行策略具有相同的放行规则。
+- [x] 在隔离空闲环境运行 `python3 -u scripts/kvbackfill_sweep.py --burst-tokens 512 --with-bypass-one`。三策略各预热一次，六轮遍历全部策略顺序。共 75 组 348 个请求。保留 trials.jsonl 和版本。先比较 bypass_one 相对 text_bypass 的 A_ready_wait、A、B_median，再对照 ordered。差值为左减右。该诊断未测 SLO，缓存明细缺失仍标未知。单 B 场景下两种绕行策略具有相同的放行规则。
+
+### Bypass-1 实测反馈 · 2026-12-24
+
+收到 12 行 SUMMARY 和 1 条 RUN。未核实服务器 HEAD 和完整逐请求文件。下表直接取 bypass_one 减 text_bypass 的 6 轮配对差值中位数（ms），负值代表 Bypass-1 更快。B 先取每轮文本请求的组内中位数。
+
+| B 数 | A 首内容 | A 的 ACK 耗时 | A 从 ready 到转发 | B 首内容中位数 |
+|---:|---:|---:|---:|---:|
+| 1 | −4.5 | −6 | 0 | −3.5 |
+| 2 | −56 | +0.5 | −46 | +76.5 |
+| 4 | −225 | −3.5 | −203 | +146.25 |
+| 8 | −516 | −0.5 | −517.5 | +158 |
+
+所有 24 个 Bypass-1 组均恰有一个 B 越过 A，A 就绪时该 B 均已收到首块。单 B 组规则相同，实际间隔最大 51 ms，其他档 2–4 ms。组缓存为 1024，逐请求归属未知。8 个 B 时相对 ordered，Bypass-1 的 A 首内容 +39.5 ms、B 组中位数 −40 ms。不能把上述差值加权推算总体收益或 SLO 满足率。
+
+后续先复用 trials.jsonl，按入队至首内容的逐请求时间探索不同截止时间下的达标数，分别列出 A、B 与总体。正式评估须独立预设时限。若需验证多放一个短请求的价值，直接对照相同负载下的固定上限 1 与 2，避免用 1 与全部绕行的差异推断动态策略必胜。
