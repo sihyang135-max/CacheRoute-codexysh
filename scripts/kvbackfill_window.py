@@ -13,6 +13,10 @@ def admission(row, model, wait_ms, slo_ms=500):
     policy = row["policy"]
     if policy in ARMS[:3]:
         return None
+    margin = 0
+    if policy == "wait_kvbackfill_margin":
+        margin = row["margin_ms"]
+        policy = "wait_kvbackfill"
     if policy not in ARMS:
         raise ValueError(policy)
     limit = LIMITS.get(policy)
@@ -82,6 +86,8 @@ def admission(row, model, wait_ms, slo_ms=500):
                     else:
                         d = mix.pilot.decide(now_ms, a, task.trace, self.prior, model, slo_ms,
                                              round(self._READY_DEQUEUE_INTERVAL_S*1000))
+                        if d["allow"] and d["slack_A_ms"] < margin:
+                            d.update(allow=False, reason="head_margin")
                     row["decisions"].append(dict(at=now_ms, seq=seq, prior=len(self.prior), **d))
                     if d["allow"]:
                         await self._release_prepared_task_to_ready(
