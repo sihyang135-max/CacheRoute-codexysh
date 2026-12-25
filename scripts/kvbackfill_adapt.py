@@ -109,6 +109,53 @@ def report(rows, folder, samples):
                   "same",same,"W/T/L",sum(d>0 for d in diff),diff.count(0),sum(d<0 for d in diff))
 
 
+PAIR = ("wait_kvbackfill", "wait_kvbackfill_margin")
+
+
+def paired_plan(plan, seed):
+    rng = random.Random(seed+1000)
+    order = {c: rng.randrange(2) for c in CELLS}
+    for i,(rep,cell,lengths,_) in enumerate(plan):
+        reverse = (rep+order[cell])%2 if rep else i%2
+        yield rep,cell,lengths,PAIR[::-1] if reverse else PAIR
+
+
+def paired_report(rows, folder, samples):
+    groups = {}
+    for r in rows:
+        if r["rep"]:
+            key = (tuple(r["cell"]),r["rep"],r["policy"])
+            if key in groups or r.get("error"):
+                raise ValueError("Duplicate or failed trial")
+            groups[key] = r
+    if len(groups) != len(CELLS)*samples*2:
+        raise ValueError("Incomplete paired experiment")
+    with (folder/"summary.csv").open("x", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["slo","count","kind","policy","margin_ms","A","B","all","N",
+                    "A_p95","passes","changed_pairs","wins","ties","losses"])
+        total = [0,0,0,0]
+        for cell in CELLS:
+            batches = [[groups[cell,i,p] for i in range(1,samples+1)] for p in PAIR]
+            pairs = list(zip(*batches))
+            if any(x["lengths"] != y["lengths"] for x,y in pairs):
+                raise ValueError("Unpaired inputs")
+            changed = sum(x["passed_seq"] != y["passed_seq"] for x,y in pairs)
+            scores = []
+            for idx,batch in enumerate(batches):
+                a = sum(r["a_ok"] for r in batch)
+                n = sum(r["total_ok"] for r in batch)
+                passes = dict(Counter(len(r["passed_seq"]) for r in batch))
+                diff = [x["total_ok"]-y["total_ok"] for x,y in zip(batch,batches[1-idx])]
+                w.writerow([*cell,PAIR[idx],batch[0]["margin_ms"],a,n-a,n,samples*(1+cell[1]),
+                            mix.slo.quantiles([r["a_ms"] for r in batch])[3],passes,changed,
+                            sum(d>0 for d in diff),diff.count(0),sum(d<0 for d in diff)])
+                scores.extend([a,n])
+            total = [x+y for x,y in zip(total,scores)]
+            print("CELL",*cell,"A/all",*scores[:2],"->",*scores[2:],"changed",changed,"passes",passes)
+        print("TOTAL A/all",*total[:2],"->",*total[2:])
+
+
 async def main(args):
     local = json.loads((Path(os.environ["KVBACKFILL_AUDIT_DIR"])/"local.json").read_text())
     extra = json.loads(args.post_profile.read_text())
@@ -121,25 +168,31 @@ async def main(args):
         raise ValueError("Profile mismatch")
     model["post_by_length"] = table
     plan = list(schedule(args.seed,args.samples))
+    margin = getattr(args, "pair_margin_ms", None)
+    if margin is not None:
+        if not math.isfinite(margin) or margin <= 0:
+            raise ValueError("Expected a positive finite margin")
+        plan = list(paired_plan(plan,args.seed))
     if args.smoke_only:
         plan = plan[:2]
-    print("PLAN",len(plan)*6,"groups",sum((1+c[1])*6 for _,c,_,_ in plan),"requests including warmups")
+    print("PLAN",sum(len(ps) for _,_,_,ps in plan),"groups",sum((1+c[1])*len(ps) for _,c,_,ps in plan),"requests including warmups")
     if args.check:
         return
     os.environ.update(PREPARE_CONCURRENCY="8",READY_CONCURRENCY="8",PROXY_TEXT_BYPASS_MAX_PER_FLUSH="1")
     import proxy.queue.manager as q
     from kvbackfill_calibrate import fetch, metrics
-    folder = Path(tempfile.mkdtemp(prefix="adapt-",dir=mix.ROOT/"experiment_artifacts"))
+    folder = Path(tempfile.mkdtemp(prefix="adapt-" if margin is None else "margin-",dir=mix.ROOT/"experiment_artifacts"))
     print("OUTPUT",folder,flush=True)
     files = [Path(mod.__file__) for mod in (window,mix,mix.pilot,mix.sweep,mix.slo,q)] + [Path(__file__)]
     hashes = {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-    (folder/"config.json").write_text(json.dumps(dict(profile=extra,seed=args.seed,plan=plan,
+    (folder/"config.json").write_text(json.dumps(dict(profile=extra,seed=args.seed,plan=plan,pair_margin_ms=margin,
                                                        wait_ms=WAIT,sha256=hashes),indent=2))
     rows = []
     for block,(rep,cell,lengths,rotation) in enumerate(plan,1):
         for policy in rotation:
             row = dict(rep=rep,cell=cell,deadline_ms=cell[0],count=cell[1],lengths=lengths,
                        policy=policy,kid=local["kid"],rid=9600000+10*len(rows),tags=[],usage={},decisions=[])
+            row["margin_ms"] = margin if policy == PAIR[1] else 0
             hook = window.admission(row,model,WAIT,cell[0])
             try:
                 try:
@@ -159,7 +212,7 @@ async def main(args):
         if block<=2 or (block-2)%4==0:
             print("PROGRESS",block,"/",len(plan),flush=True)
     if not args.smoke_only:
-        report(rows,folder,args.samples)
+        (report if margin is None else paired_report)(rows,folder,args.samples)
 
 
 if __name__ == "__main__":
@@ -167,6 +220,7 @@ if __name__ == "__main__":
     parser.add_argument("--post-profile",type=Path,required=True)
     parser.add_argument("--samples",type=int,choices=(12,24),default=12)
     parser.add_argument("--seed",type=int,default=49)
+    parser.add_argument("--pair-margin-ms",type=float,help="pair original dynamic admission with an A-only guard")
     flags = parser.add_mutually_exclusive_group()
     flags.add_argument("--check",action="store_true")
     flags.add_argument("--smoke-only",action="store_true")
