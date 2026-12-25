@@ -64,3 +64,5 @@ For the bounded-window pilot add `--wait-ms 5 --seed 46` to the choice runner. U
 The optional `scripts/kvbackfill_adapt.py` runner accepts the frozen post profile and `--check` for offline validation. See the [experiment plan](../../docs/KVBackfill_plan.md) for the eight workload cells and paired scoring. Use an isolated idle test stack for measured runs.
 
 Use `--pair-margin-ms 17.5 --seed 50` on the adaptation runner for the two-policy head-slack comparison described in the [experiment plan](../../docs/KVBackfill_plan.md). Omit the margin option for the original six arms.
+
+Use `scripts/kvbackfill_formal.py` with the frozen post profile and `--check` to validate the formal plan without inference. See the [experiment protocol](../../docs/KVBackfill_plan.md) for the isolated stack, seeds, smoke runs and output metrics.
