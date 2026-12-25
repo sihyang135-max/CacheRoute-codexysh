@@ -1,4 +1,4 @@
-"""Compare immediate release and a separate controlled four-ready choice experiment."""
+"""Compare four-ready selection or use --wait-ms for the bounded-window pilot."""
 import argparse
 import asyncio
 from collections import Counter
@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import kvbackfill_mixed as mix
+import kvbackfill_window as window
 
 ARMS = ("bypass_one", "sjf_one", "kvbackfill_v2_post",
         "four_first", "four_sjf", "four_v2_one")
@@ -52,13 +53,13 @@ def admission(row, model):
     return Choice
 
 
-def schedule(seed):
+def schedule(seed, arms=ARMS):
     for order, rotation in mix.schedule(seed):
-        yield order, tuple(ARMS[mix.POLICIES.index(p)] for p in rotation)
+        yield order, tuple(arms[mix.POLICIES.index(p)] for p in rotation)
 
 
-def report(rows, label):
-    groups = {p: {} for p in ARMS}
+def report(rows, label, arms=ARMS):
+    groups = {p: {} for p in arms}
     for r in rows:
         if r["rep"]:
             key = (r["rep"], tuple(r["lengths"]))
@@ -66,7 +67,7 @@ def report(rows, label):
             if key in group or r.get("error"):
                 raise ValueError("Duplicate or failed trial")
             group[key] = r
-    ref = groups[ARMS[0]]
+    ref = groups[arms[0]]
     if not ref or any(set(g) != set(ref) for g in groups.values()):
         raise ValueError("Unpaired trials")
     print("SCORES", label, "A_n", len(ref), "all_n", 5*len(ref))
@@ -82,27 +83,38 @@ def report(rows, label):
             sizes[len(r["choices"][0]["ready"]) if r["choices"] else 0] += 1
             passes[len(r["passed_lengths"])] += 1
         print("RESULT", label, p, "A/B/all", a, total-a, total,
-              "A_p95", mix.slo.quantiles(lat)[3], "first_pool", dict(sizes), "passes", dict(passes))
-    for offset in (0, 3):
-        for i, j in ((1, 0), (2, 0), (2, 1)):
-            p, b = ARMS[offset+i], ARMS[offset+j]
-            diffs = []
-            da = same = both = 0
-            for k, r in groups[p].items():
-                base = groups[b][k]
-                x, _, y = mix.counts(r)
-                u, _, v = mix.counts(base)
-                da += x-u
-                diffs.append(y-v)
-                same += r["passed_lengths"] == base["passed_lengths"]
-                both += bool(r["choices"] and base["choices"])
-            print("PAIR", label, p, b, "W/T/L", sum(d>0 for d in diffs), diffs.count(0),
-                  sum(d<0 for d in diffs), "net_A/all", da, sum(diffs), "same", same, "both", both)
+              "A_p95", mix.slo.quantiles(lat)[3], "first_pool", "NA" if p in window.ARMS[:3] and arms == window.ARMS else dict(sizes), "passes", dict(passes))
+        if p in window.ARMS[3:]:
+            waits = [r.get("wait_actual_ms") for r in g.values()]
+            print("WAIT", label, p, "p95_ms", mix.slo.quantiles(waits)[3],
+                  "trigger", dict(Counter(r.get("trigger", "no_choice") for r in g.values())))
+    if arms == window.ARMS:
+        pairs = [(5,i) for i in range(5)] + [(3,2)]
+    else:
+        pairs = [(o+i,o+j) for o in (0,3) for i,j in ((1,0),(2,0),(2,1))]
+    for i,j in pairs:
+        p, b = arms[i], arms[j]
+        diffs = []
+        da = same = both = 0
+        for k, r in groups[p].items():
+            base = groups[b][k]
+            x, _, y = mix.counts(r)
+            u, _, v = mix.counts(base)
+            da += x-u
+            diffs.append(y-v)
+            same += r["passed_lengths"] == base["passed_lengths"]
+            both += bool(r["choices"] and base["choices"])
+        print("PAIR", label, p, b, "W/T/L", sum(d>0 for d in diffs), diffs.count(0),
+              sum(d<0 for d in diffs), "net_A/all", da, sum(diffs), "same", same, "both", "NA" if arms == window.ARMS and j < 3 else both)
 
 
 async def main(args):
     if args.rounds < 1:
         raise ValueError("Positive rounds required")
+    wait = getattr(args, "wait_ms", None)
+    if wait is not None and (not math.isfinite(wait) or wait < 0):
+        raise ValueError("Expected finite non-negative wait")
+    arms = ARMS if wait is None else window.ARMS
     local = json.loads((Path(os.environ["KVBACKFILL_AUDIT_DIR"])/"local.json").read_text())
     extra = json.loads(args.post_profile.read_text())
     model = mix.frozen(mix.previous(mix.ROOT, Path(extra["history"])), local["kid"])
@@ -114,31 +126,38 @@ async def main(args):
         raise ValueError("Profile mismatch")
     model["post_by_length"] = table
     seeds = list(range(args.seed, args.seed+args.rounds))
-    plan = [(0, mix.LENGTHS, ARMS), (0, mix.LENGTHS[::-1], ARMS[::-1])]
+    plan = [(0, mix.LENGTHS, arms), (0, mix.LENGTHS[::-1], arms[::-1])]
     if not args.smoke_only:
         for rep, seed in enumerate(seeds, 1):
-            plan.extend((rep, order, rotation) for order, rotation in schedule(seed))
+            plan.extend((rep, order, rotation) for order, rotation in schedule(seed, arms))
     print("PLAN", len(plan)*6, "groups including 12 warmups", "seeds", seeds)
     if args.check:
         return
     os.environ.update(PREPARE_CONCURRENCY="8", READY_CONCURRENCY="8", PROXY_TEXT_BYPASS_MAX_PER_FLUSH="1")
     import proxy.queue.manager as q
     from kvbackfill_calibrate import fetch, metrics
-    folder = Path(tempfile.mkdtemp(prefix="choice-", dir=mix.ROOT/"experiment_artifacts"))
+    folder = Path(tempfile.mkdtemp(prefix="choice-" if wait is None else "window-", dir=mix.ROOT/"experiment_artifacts"))
     print("OUTPUT", folder, flush=True)
-    files = [Path(mod.__file__) for mod in (mix, mix.pilot, mix.sweep, q)] + [Path(__file__)]
+    files = [Path(mod.__file__) for mod in (mix, mix.pilot, mix.sweep, q, window)] + [Path(__file__)]
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
-    (folder/"config.json").write_text(json.dumps(dict(profile=extra, seeds=seeds, plan=plan, sha256=hashes), indent=2))
+    (folder/"config.json").write_text(json.dumps(dict(profile=extra, wait_ms=wait, seeds=seeds, plan=plan, sha256=hashes), indent=2))
     rows = []
     for block, (rep, order, rotation) in enumerate(plan, 1):
         for policy in rotation:
             row = dict(rep=rep, policy=policy, lengths=order, count=4, kid=local["kid"],
                        rid=9500000+10*len(rows), decisions=[], tags=[], usage={})
-            hook = admission(row, model)
+            hook = admission(row, model) if wait is None else window.admission(row, model, wait)
             try:
-                await mix.sweep.trial(q, local, row, fetch, metrics, admission=hook)
+                try:
+                    await mix.sweep.trial(q, local, row, fetch, metrics, admission=hook)
+                finally:
+                    if wait is not None and hook:
+                        await hook.cleanup()
                 mix.validate(row, hook)
-                if policy != "kvbackfill_v2_post" and len(row["passed_lengths"]) > 1:
+                if wait is not None:
+                    if len(row["passed_lengths"]) > window.LIMITS.get(policy, 4):
+                        raise RuntimeError("Fixed SJF limit violated")
+                elif policy != "kvbackfill_v2_post" and len(row["passed_lengths"]) > 1:
                     raise RuntimeError("One-pass limit violated")
                 rows.append(row)
             except Exception as exc:
@@ -150,9 +169,9 @@ async def main(args):
                     print(json.dumps(row, default=str), file=f)
         print("PROGRESS", block, "/", len(plan), flush=True)
         if rep and (block-2) % 24 == 0:
-            report(rows[-144:], rep)
+            report(rows[-144:], rep, arms)
     if not args.smoke_only:
-        report(rows, "all")
+        report(rows, "all", arms)
 
 
 if __name__ == "__main__":
@@ -160,6 +179,7 @@ if __name__ == "__main__":
     parser.add_argument("--post-profile", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seed", type=int, default=43)
+    parser.add_argument("--wait-ms", type=float, help="run the six bounded-window arms instead")
     flags = parser.add_mutually_exclusive_group()
     flags.add_argument("--check", action="store_true")
     flags.add_argument("--smoke-only", action="store_true")
