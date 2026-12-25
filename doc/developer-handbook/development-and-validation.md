@@ -60,3 +60,5 @@ Include head SHA, base SHA, changed files, chapter-by-chapter summary, source-of
 Run `python3 -m unittest discover -s test -p 'test_kvbackfill*.py'` offline. The optional GPU pilot in `scripts/kvbackfill_choice.py` shares the isolated cache test stack. See the [experiment plan](../../docs/KVBackfill_plan.md) for frozen profile checks, smoke runs, repeated trials and interpretation of candidate availability.
 
 For the bounded-window pilot add `--wait-ms 5 --seed 46` to the choice runner. Use `--check` for profile validation without inference. The same [experiment plan](../../docs/KVBackfill_plan.md) describes the six comparison arms and timer measurements.
+
+The optional `scripts/kvbackfill_adapt.py` runner accepts the frozen post profile and `--check` for offline validation. See the [experiment plan](../../docs/KVBackfill_plan.md) for the eight workload cells and paired scoring. Use an isolated idle test stack for measured runs.
