@@ -49,12 +49,21 @@ def fit(source, kid, *, benefit=False):
     return profile
 
 
+def cost(model, trace):
+    if "by_length" in model:
+        return model["by_length"].get(trace.get("input_tokens"))
+    return model
+
+
 def decide(now, a, b, previous, model, deadline, interval):
     """Inputs are current traces only. The gate opens on first chunk, not content."""
     if not model or any(t.get("proxy_enqueue_ms") is None for t in (a, b)):
         return dict(allow=False, reason="unknown")
     if a.get("kv_ack_end_ms") is not None or a.get("prepare_error_ms") is not None:
         return dict(allow=False, reason="head_done")
+    current = cost(model, b)
+    if not current:
+        return dict(allow=False, reason="unknown")
     cursor = now
     for y in previous:
         start = y.get("forward_start_ms")
@@ -62,15 +71,18 @@ def decide(now, a, b, previous, model, deadline, interval):
             if start is not None:
                 cursor = max(cursor, start + interval)
             continue
+        previous_cost = cost(model, y)
+        if not previous_cost:
+            return dict(allow=False, reason="unknown")
         if start is not None:
-            if now >= start + model["gate"]:
+            if now >= start + previous_cost["gate"]:
                 return dict(allow=False, reason="pending_overrun")
-            cursor = max(cursor, start + max(interval, model["gate"]))
+            cursor = max(cursor, start + max(interval, previous_cost["gate"]))
         else:
-            cursor += max(interval, model["gate"])
+            cursor += max(interval, previous_cost["gate"])
     remaining = max(0, a["proxy_enqueue_ms"] + model["prep"] - now)
-    a_finish = max(now + remaining, cursor + max(interval, model["gate"])) + model["post"]
-    b_finish = cursor + model["content"]
+    a_finish = max(now + remaining, cursor + max(interval, current["gate"])) + model["post"]
+    b_finish = cursor + current["content"]
     slack_a = a["proxy_enqueue_ms"] + deadline - a_finish
     slack_b = b["proxy_enqueue_ms"] + deadline - b_finish
     reason = "head_deadline" if slack_a < 0 else "text_deadline" if slack_b < 0 else "fits"
@@ -89,10 +101,18 @@ def benefit_decision(now, a, b, previous, ahead, model, deadline, interval):
         return result
     if not model.get("ordered_gate"):
         return dict(result, allow=False, reason="unknown")
-    step = max(model["gate"], interval)
-    first_after_a = (now + max(result["remaining_ms"], result["pending_ms"])
-                     + max(model["ordered_gate"], interval) + model["content"])
-    wait_finish = first_after_a + len(ahead) * step
+    current = cost(model, b)
+    step = max(current["gate"], interval)
+    cursor = (now + max(result["remaining_ms"], result["pending_ms"])
+              + max(model["ordered_gate"], interval))
+    earlier_slacks = []
+    for prior in ahead:
+        c = cost(model, prior)
+        if not c or prior.get("proxy_enqueue_ms") is None:
+            return dict(result, allow=False, reason="unknown")
+        earlier_slacks.append(prior["proxy_enqueue_ms"] + deadline - cursor - c["content"])
+        cursor += max(c["gate"], interval)
+    wait_finish = cursor + current["content"]
     slack_wait = b["proxy_enqueue_ms"] + deadline - wait_finish
     result.update(wait_slack_B_ms=slack_wait, ahead=len(ahead),
                   predicted_wait_ms=wait_finish - b["proxy_enqueue_ms"],
@@ -101,12 +121,8 @@ def benefit_decision(now, a, b, previous, ahead, model, deadline, interval):
         return dict(result, allow=False, reason="on_time_if_wait")
     # A rescue should not turn an earlier ready text from on-time to late.
     shift = max(0, result["pending_ms"] + step - result["remaining_ms"])
-    for rank, prior in enumerate(ahead):
-        if prior.get("proxy_enqueue_ms") is None:
-            return dict(result, allow=False, reason="unknown")
-        slack = prior["proxy_enqueue_ms"] + deadline - (first_after_a + rank * step)
-        if 0 <= slack < shift:
-            return dict(result, allow=False, reason="displaces_text")
+    if any(0 <= slack < shift for slack in earlier_slacks):
+        return dict(result, allow=False, reason="displaces_text")
     return dict(result, reason="predicted_rescue")
 
 
@@ -145,7 +161,11 @@ def controller(row, model, deadline):
                         instance_id=instance_id, q=self._qmap.get(instance_id),
                         buf=buf, seq=seq, task=task, bypass=True, blocked_seq=head)
                     return
-                if decision["reason"] not in ("on_time_if_wait", "text_deadline"):
+                # With mixed lengths a shorter candidate may still fit A's budget.
+                skippable = ("on_time_if_wait", "text_deadline")
+                if model and "by_length" in model:
+                    skippable += ("head_deadline", "displaces_text")
+                if decision["reason"] not in skippable:
                     return
                 ahead.append(task.trace)
 
