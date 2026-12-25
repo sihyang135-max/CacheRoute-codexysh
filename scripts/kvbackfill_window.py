@@ -5,10 +5,10 @@ import time
 import kvbackfill_mixed as mix
 
 ARMS = ("ordered", "text_bypass", "bypass_one", "wait_sjf_one", "wait_sjf_two", "wait_kvbackfill")
-LIMITS = {"wait_sjf_one": 1, "wait_sjf_two": 2}
+LIMITS = {"wait_sjf_three": 3, "wait_sjf_one": 1, "wait_sjf_two": 2}
 
 
-def admission(row, model, wait_ms, slo_ms=500):
+def admission(row, model, wait_ms, slo_ms=500, *, timer_only=False, guard_cap=None):
     row["choices"] = []
     policy = row["policy"]
     if policy in ARMS[:3]:
@@ -17,9 +17,10 @@ def admission(row, model, wait_ms, slo_ms=500):
     if policy == "wait_kvbackfill_margin":
         margin = row["margin_ms"]
         policy = "wait_kvbackfill"
-    if policy not in ARMS:
+    if policy not in ARMS and policy not in LIMITS:
         raise ValueError(policy)
     limit = LIMITS.get(policy)
+    cap = guard_cap if limit is None else limit
     timers = []
 
     class Window(mix.pilot.controller(row, model, slo_ms)):
@@ -62,14 +63,14 @@ def admission(row, model, wait_ms, slo_ms=500):
                 self.started = now
             deadline = self.started + wait_ms/1000
             if not self.expired:
-                if now < deadline and len(buf) < row["count"]:
+                if now < deadline and (timer_only or len(buf) < row["count"]):
                     if not timers:
                         timers.append(asyncio.create_task(self._wake(instance_id, deadline)))
                     return
                 self.expired = True
                 row["wait_actual_ms"] = round((now-self.started)*1000, 3)
                 row["trigger"] = "full" if now < deadline else "timeout"
-            while buf and (limit is None or len(self.prior) < limit):
+            while buf and (cap is None or len(self.prior) < cap):
                 if "kv_ack_end_ms" in a or "prepare_error_ms" in a:
                     return
                 now_ms = time.time_ns() // 1000000
