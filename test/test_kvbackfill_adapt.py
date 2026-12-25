@@ -55,3 +55,27 @@ class AdaptTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(adapt.window.time,"time_ns",return_value=60000000):
                 await manager._flush_prepared_to_ready("x")
             self.assertEqual(len(manager.released),expected)
+
+    def test_margin_balance(self):
+        plan = list(adapt.paired_plan(adapt.schedule(50,12),50))
+        self.assertEqual(len(plan),98)
+        for cell in adapt.CELLS:
+            self.assertEqual(Counter(ps[0] for rep,c,_,ps in plan if rep and c==cell),
+                             Counter(adapt.PAIR*6))
+
+    async def test_margin_only_on_head(self):
+        model = dict(prep=205,post=220,by_length={2048:dict(gate=209,content=209)})
+        for margin,expected in [(0,[2]),(11,[2]),(17.5,[])]:
+            row = dict(policy=adapt.PAIR[bool(margin)],margin_ms=margin,count=1,decisions=[])
+            class Manager(adapt.window.admission(row,model,5,500),Stub):
+                pass
+            manager = Manager()
+            manager.head = NS(prepare_seq=1,trace=dict(injection_mode="kvcache",proxy_enqueue_ms=0))
+            manager._instance_prepared_buffer["x"][2] = NS(
+                trace=dict(injection_mode="text",proxy_enqueue_ms=2,input_tokens=2048))
+            with patch.object(adapt.window.time,"time_ns",return_value=60000000):
+                await manager._flush_prepared_to_ready("x")
+            self.assertEqual(manager.released,expected)
+            d = row["decisions"][0]
+            self.assertEqual((d["slack_A_ms"],d["slack_B_ms"]),(11,233))
+            self.assertEqual(d["reason"],"fits" if expected else "head_margin")
