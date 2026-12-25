@@ -494,3 +494,10 @@ V1 有 8/9 条最终预测余量只有 0–2 ms，转发前误差范围 −33 �
 使用适应性筛查的八个场景。主对照为 wait_sjf_two，另含 ordered、text_bypass、bypass_one 和 wait_sjf_one。消融 wait_kvbackfill 保留 5 ms 等待但移除余量，no_wait_margin 保留余量但去掉等待。kvbackfill_final 为 5 ms 等待加 17.5 ms 队头余量。策略按 arm 字段区分。默认实现未变。
 
 主要指标为各场景和按请求汇总的首内容 SLO 达标率，同时报告 A 与 B 分项、A P95。首内容从 Proxy 入队计至首次有效内容，不能等同于客户端首个流式块。时延均值和分位数使用有效样本，P99 以合并后的充分样本为主。burst_rps 为请求数除以各批最早入队至最后一次转发结束的时长之和，仅表示受控突发负载下的请求处理速率。summary.csv 为 72 行汇总，pairs.csv 为 1344 个同轮同场景同输入顺序配对，差值均为最终策略减基线。原始记录见 trials.jsonl，计划与源码摘要见 config.json。真实结果待测，不根据正式结果重新选参。
+
+
+### 正式结果的只读核验
+
+正式脚本版本 2e03ab6。三轮终端汇总显示，最终版相对 wait_sjf_two 的 KV 达标数增加 121，Text 减少 39，合计增加 82。待从服务器逐组核验。容器项目根目录运行 `python3 -u scripts/kvbackfill_review.py`。默认读取 experiment_artifacts 内 formal-uhtkt130、formal-9pq2ny_v、formal-v8w_mlxc。可用 --root 指定这三个目录共同的父目录。无需推理服务，不改原始文件。
+
+检查组与配对记录、预测与评分口径、三轮配置一致性、组级缓存计数及缺失值。HEAD 按最后一个文本入队与首个文本准备完成时刻的先后统计，同毫秒不能断定先后。即使全部已入队也不能证明未来无新请求。DECISIONS 按日志记录的决策调用计数，包含重复尝试。只改变一项估计判断是否翻转，不重新模拟后续执行。SYNTHETIC 是合成状态，不能混入真实请求。GAIN 提供场景等权和剔除场景复核。SUBSET 按实际回填数分组，不能解释为因果效应。PAIR 在每个种子内按含八个场景的 rep 块配对重采样，区间只反映当前设计下的条件波动。
