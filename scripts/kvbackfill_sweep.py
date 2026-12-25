@@ -81,9 +81,9 @@ async def workload(manager, tasks):
 def summarize(tasks, record, local):
     a, *texts = tasks
     x = a.trace
-    for t in tasks:
+    for i, t in enumerate(tasks):
         u = record["usage"][str(t.request_id)]
-        if t is not a and u["prompt_tokens"] != record["tokens"]:
+        if t is not a and u["prompt_tokens"] != lengths_for(record)[i-1]:
             raise ValueError(f"Unexpected B input length: {u}")
         if t.error or "prepare_error_ms" in t.trace:
             raise RuntimeError(f"Invalid preparation for {t.request_id}")
@@ -128,6 +128,13 @@ def summarize(tasks, record, local):
     return stats
 
 
+def lengths_for(record):
+    lengths = record["lengths"] if "lengths" in record else [record["tokens"]] * record["count"]
+    if len(lengths) != record["count"]:
+        raise ValueError("Wrong number of requested text lengths")
+    return lengths
+
+
 async def trial(q, local, record, fetch, metrics, *, admission=None):
     class Observer(q.QueueManager):
         async def iter_response(self, task):
@@ -157,10 +164,12 @@ async def trial(q, local, record, fetch, metrics, *, admission=None):
     for i, t in enumerate(tasks):
         t.instance_body["stream_options"] = {"include_usage": True}
         if i:
-            t.req_obj.Service.Knowledge_length = record["tokens"] - 47
+            target = lengths_for(record)[i-1]
+            t.req_obj.Service.Knowledge_length = target - 47
+            t.trace.update(input_tokens=target, knowledge_proxy_tokens=target - 47)
             tag = secrets.token_hex(8)
             record["tags"].append(tag)
-            contexts[id(t.instance_body)] = size_context(t, record["tokens"], tag, original, fetch)
+            contexts[id(t.instance_body)] = size_context(t, target, tag, original, fetch)
 
     def inject(instance_body, endpoint_type, retrieved_context, injection_type="text"):
         if injection_type == "text":
