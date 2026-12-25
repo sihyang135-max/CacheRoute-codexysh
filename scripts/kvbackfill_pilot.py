@@ -81,12 +81,18 @@ def decide(now, a, b, previous, model, deadline, interval):
         else:
             cursor += max(interval, previous_cost["gate"])
     remaining = max(0, a["proxy_enqueue_ms"] + model["prep"] - now)
-    a_finish = max(now + remaining, cursor + max(interval, current["gate"])) + model["post"]
+    post = model["post"]
+    if "post_by_length" in model:
+        lengths = [y.get("input_tokens") for y in (*previous, b)]
+        if any(n not in model["post_by_length"] for n in lengths):
+            return dict(allow=False, reason="unknown")
+        post = model["post_by_length"][max(lengths)]
+    a_finish = max(now + remaining, cursor + max(interval, current["gate"])) + post
     b_finish = cursor + current["content"]
     slack_a = a["proxy_enqueue_ms"] + deadline - a_finish
     slack_b = b["proxy_enqueue_ms"] + deadline - b_finish
     reason = "head_deadline" if slack_a < 0 else "text_deadline" if slack_b < 0 else "fits"
-    return dict(allow=reason == "fits", reason=reason, remaining_ms=remaining,
+    return dict(allow=reason == "fits", reason=reason, remaining_ms=remaining, post_ms=post,
                 pending_ms=cursor-now, slack_A_ms=slack_a, slack_B_ms=slack_b)
 
 
@@ -176,7 +182,7 @@ def controller(row, model, deadline):
             if head == self.head.prepare_seq and head not in buf and buf:
                 candidate = buf[min(buf)]
                 now = time.time_ns() // 1000000
-                if row["policy"] == "kvbackfill_v2":
+                if row.get("admission_policy", row["policy"]) == "kvbackfill_v2":
                     return await self._benefit_flush(instance_id, head, buf, now)
                 if row["policy"] == "bypass_two":
                     decision = dict(allow=len(self.prior) < 2, reason="fixed_two")
