@@ -66,3 +66,5 @@ The optional `scripts/kvbackfill_adapt.py` runner accepts the frozen post profil
 Use `--pair-margin-ms 17.5 --seed 50` on the adaptation runner for the two-policy head-slack comparison described in the [experiment plan](../../docs/KVBackfill_plan.md). Omit the margin option for the original six arms.
 
 Use `scripts/kvbackfill_formal.py` with the frozen post profile and `--check` to validate the formal plan without inference. See the [experiment protocol](../../docs/KVBackfill_plan.md) for the isolated stack, seeds, smoke runs and output metrics.
+
+For read-only verification of the three frozen runs use `python3 scripts/kvbackfill_review.py` from the repository root. See the [experiment plan](../../docs/KVBackfill_plan.md) for required artifacts and interpretation limits. The existing offline unit test command covers the reviewer checks.
