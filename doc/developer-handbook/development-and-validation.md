@@ -62,3 +62,5 @@ Run `python3 -m unittest discover -s test -p 'test_kvbackfill*.py'` offline. The
 For the bounded-window pilot add `--wait-ms 5 --seed 46` to the choice runner. Use `--check` for profile validation without inference. The same [experiment plan](../../docs/KVBackfill_plan.md) describes the six comparison arms and timer measurements.
 
 The optional `scripts/kvbackfill_adapt.py` runner accepts the frozen post profile and `--check` for offline validation. See the [experiment plan](../../docs/KVBackfill_plan.md) for the eight workload cells and paired scoring. Use an isolated idle test stack for measured runs.
+
+Use `--pair-margin-ms 17.5 --seed 50` on the adaptation runner for the two-policy head-slack comparison described in the [experiment plan](../../docs/KVBackfill_plan.md). Omit the margin option for the original six arms.
