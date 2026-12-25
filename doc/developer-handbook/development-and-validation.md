@@ -53,3 +53,8 @@ Record PASSED, FAILED, ERROR, SKIPPED, DESELECTED, NOT RUN, and ENVIRONMENT-BLOC
 ## Required PR evidence
 
 Include head SHA, base SHA, changed files, chapter-by-chapter summary, source-of-truth decisions, status classifications, root README changes, runtime/API/dependency/package-discovery confirmations, exact test results, wheel filename/size/SHA-256 when built, network test status, known baseline limitations, and handbook impact.
+
+
+### KVBackfill choice pilot (experimental branch)
+
+Run `python3 -m unittest discover -s test -p 'test_kvbackfill*.py'` offline. The optional GPU pilot in `scripts/kvbackfill_choice.py` shares the isolated cache test stack. See the [experiment plan](../../docs/KVBackfill_plan.md) for frozen profile checks, smoke runs, repeated trials and interpretation of candidate availability.
