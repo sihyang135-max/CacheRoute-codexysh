@@ -372,10 +372,10 @@ ls -dt experiment_artifacts/lengths-*/ | head -3
 
 由 GPT 负责改代码、测试、提交并给出服务器运行命令。用户负责在实验室服务器执行并反馈精简结果。
 
-- [ ] 先读 scripts/kvbackfill_lengths.py 的历史估计、kvbackfill_sweep.py 的请求构造与 usage 校验、kvbackfill_pilot.py 的 decide、benefit_decision 和 controller，以及 proxy/queue/manager.py 的放行与转发逻辑。
-- [ ] 新增实验入口 scripts/kvbackfill_mixed.py（待实现），按 B1–B4 各自的完整聊天输入定长。逐请求写入长度、知识长度代理、前缀标签和序号，使用 usage 核对。保留等长实验和原有基线行为。
-- [ ] V1 保持最早就绪序号优先，按已放行请求各自的门控剩余耗时累计，再评估候选自身耗时。V2 对按序等待、候选提前执行、受影响的前序文本分别使用各自的成本。将同长度公式中的 k×g 改为逐项求和。若当前长候选不满足条件，继续检查是否有可行短候选；只对全局不可行的情况停止扫描。不得使用未来实测值。明确记录这一处扫描逻辑调整。
-- [ ] CPU 回归运行 python3 test/test_kvbackfill_pilot.py 和 python3 scripts/kvbackfill_probe.py。补测长在前短在后、反向顺序、等长退化、缺少估计、无候选、A 就绪恢复及无重复转发。跑模拟后端后提交。保持 7B 单卡，暂不增加 V3，不动 IWS、Scheduler、KDN 或推理后端。
+- [x] 先读 scripts/kvbackfill_lengths.py 的历史估计、kvbackfill_sweep.py 的请求构造与 usage 校验、kvbackfill_pilot.py 的 decide、benefit_decision 和 controller，以及 proxy/queue/manager.py 的放行与转发逻辑。
+- [x] 新增实验入口 scripts/kvbackfill_mixed.py，按 B1–B4 各自的完整聊天输入定长。逐请求写入长度、知识长度代理、前缀标签和序号，使用 usage 核对。保留等长实验和原有基线行为。
+- [x] V1 保持最小已就绪准备序号优先，按已放行请求各自的门控剩余耗时累计，再评估候选自身耗时。V2 对按序等待、候选提前执行、受影响的前序文本分别使用各自的成本。将同长度公式中的 k×g 改为逐项求和。若当前长候选不满足条件，继续检查是否有可行短候选；只对全局不可行的情况停止扫描。不得使用未来实测值。明确记录这一处扫描逻辑调整。
+- [x] CPU 回归运行 python3 test/test_kvbackfill_pilot.py 和 python3 scripts/kvbackfill_probe.py。补测长在前短在后、反向顺序、等长退化、缺少估计、无候选、A 就绪恢复及无重复转发。跑模拟后端后提交。保持 7B 单卡，暂不增加 V3，不动 IWS、Scheduler、KDN 或推理后端。
 
 ### 3. 下午做混合负载预实验
 
@@ -390,3 +390,10 @@ ls -dt experiment_artifacts/lengths-*/ | head -3
 2. 若动态策略有净收益，定位收益出现的顺序和条件，安排独立重复，并补一个最短就绪文本优先的简单对照，区分排序收益与 SLO 判断收益。若只改善分类时延，按权衡报告。若固定策略仍相当或更优，先复核预测误差和时序，不继续堆叠规则。
 3. 将结果、限制和下一步写回本文件。同步整理一张研究动机图和论文方法提纲。1 月 7 日仍为内部交稿目标，会议截稿日期另行确认。
 
+
+### 12 月 25 日混合负载代码交付
+
+实验入口 dbc91e3，配套 d020fc4、ad87489，测试 5a42d14。V1 按每个已回填文本的实际目标长度估计剩余门控耗时。V2 按前序各自门控时间求和，按各自首内容成本检查被延误的风险。混合模式中单个候选导致的 head_deadline、displaces_text 允许继续检查后续候选。等长入口保持原扫描方式。生产服务未修改。
+
+- [x] CPU 13+5+7 项通过。在本地用模拟 KDN、ACK、SSE、计数器及合成历史参数驱动实际队列，验证 156 组 780 请求、144 行成对比较、逐条长度和转发序号。无 GPU 性能结论。
+- [ ] 容器内运行 `python3 scripts/kvbackfill_mixed.py --check`。默认读取最新含 summary.csv 的 lengths-* 目录中冻结的 config.json，指定目录用 --history。核对原标定文档。运行 `python3 -u scripts/kvbackfill_mixed.py` 自动先执行 12 组冒烟，再跑 144 组；需要单独检查时用 --smoke-only。保存 mixed-*/config.json、trials.jsonl、summary.csv、paired.csv。结果按请求首内容 500 ms 统计。B128 等列为每档 24 条文本中的达标数。PAIR 的 net 是相同排列下相对基线的达标请求净增数。异常组报错即停，保留记录，不以残缺赛程汇报总分。运行会写入测试缓存，可能淘汰旧键。
