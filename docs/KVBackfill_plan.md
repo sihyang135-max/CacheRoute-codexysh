@@ -501,3 +501,10 @@ V1 有 8/9 条最终预测余量只有 0–2 ms，转发前误差范围 −33 �
 正式脚本版本 2e03ab6。三轮终端汇总显示，最终版相对 wait_sjf_two 的 KV 达标数增加 121，Text 减少 39，合计增加 82。待从服务器逐组核验。容器项目根目录运行 `python3 -u scripts/kvbackfill_review.py`。默认读取 experiment_artifacts 内 formal-uhtkt130、formal-9pq2ny_v、formal-v8w_mlxc。可用 --root 指定这三个目录共同的父目录。无需推理服务，不改原始文件。
 
 检查组与配对记录、预测与评分口径、三轮配置一致性、组级缓存计数及缺失值。HEAD 按最后一个文本入队与首个文本准备完成时刻的先后统计，同毫秒不能断定先后。即使全部已入队也不能证明未来无新请求。DECISIONS 按日志记录的决策调用计数，包含重复尝试。只改变一项估计判断是否翻转，不重新模拟后续执行。SYNTHETIC 是合成状态，不能混入真实请求。GAIN 提供场景等权和剔除场景复核。SUBSET 按实际回填数分组，不能解释为因果效应。PAIR 在每个种子内按含八个场景的 rep 块配对重采样，区间只反映当前设计下的条件波动。
+
+
+### 离线审查结论与补充对照
+
+三轮日志核验 4608 个测量组，4032 条配对记录。对 SJF-two 净增 82，其中全长文本 +41、八文本 +40，去掉两者只剩 +1。2048-token 文本少达标 113 个，需单列。全部 576 个最终策略组的文本均在首个文本准备完成前入队。3120 次计分判断中，去掉剩余准备项未改变准入，文本侧未单独拒绝。组级 external 和 cached 增量各 1024，不能逐请求归因。现有证据限于受控突发下的队头保护与整体达标权衡。
+
+在隔离空闲服务执行 python3 -u scripts/kvbackfill_supplement.py --post-profile experiment_artifacts/post-uqi14vkw/profile.json --seed 54。支持 --check 和 --smoke-only。沿用八场景，每场景每策略 24 组，另加 12 预热组，共 6132 请求。original 保留原触发，ordered 是顺序基线。timer_dynamic、timer_guard2、timer_sjf2 和 timer_sjf3 仅按首个文本准备后的 5 ms 计时触发回填，不以已知批次大小提前触发，A 就绪照常优先。timer_guard2 与 timer_dynamic 同样保留 17.5 ms 余量和准入约束，仅限制最多两次，作为动态数量的主对照。SJF2、SJF3 无余量保护。输出 supp-*，按 arm 区分。重点看普通混合、八文本、全长、2048 文本及守护上限的贡献。这是事后选定的机制实验，不能并入原三轮，也不能替代开放到达负载验证。未改变原正式实验默认决策。
