@@ -1,4 +1,4 @@
-"""Experiment-only timer and admissions for a single KV head and four texts."""
+"""Experiment-only timer and admissions for a single KV head and a text burst."""
 import asyncio
 import time
 
@@ -8,7 +8,7 @@ ARMS = ("ordered", "text_bypass", "bypass_one", "wait_sjf_one", "wait_sjf_two", 
 LIMITS = {"wait_sjf_one": 1, "wait_sjf_two": 2}
 
 
-def admission(row, model, wait_ms):
+def admission(row, model, wait_ms, slo_ms=500):
     row["choices"] = []
     policy = row["policy"]
     if policy in ARMS[:3]:
@@ -18,7 +18,7 @@ def admission(row, model, wait_ms):
     limit = LIMITS.get(policy)
     timers = []
 
-    class Window(mix.pilot.controller(row, model, 500)):
+    class Window(mix.pilot.controller(row, model, slo_ms)):
         started = None
         expired = False
         closed = False
@@ -80,7 +80,7 @@ def admission(row, model, wait_ms):
                     elif sum("forward_end_ms" not in y for y in self.prior) >= self._ready_concurrency_per_instance-1:
                         d = dict(allow=False, reason="reserve_worker")
                     else:
-                        d = mix.pilot.decide(now_ms, a, task.trace, self.prior, model, 500,
+                        d = mix.pilot.decide(now_ms, a, task.trace, self.prior, model, slo_ms,
                                              round(self._READY_DEQUEUE_INTERVAL_S*1000))
                     row["decisions"].append(dict(at=now_ms, seq=seq, prior=len(self.prior), **d))
                     if d["allow"]:
