@@ -458,3 +458,12 @@ V1 有 8/9 条最终预测余量只有 0–2 ms，转发前误差范围 −33 �
 - 即时组保留 Bypass-one、原 V2-post，并加入 sjf_one。SJF 按已准备文本从转发至首块的预测时间 gate 排序，同值按 prepare_seq。准备完成时逐个持锁入缓冲并触发放行，首次通常只有一个候选。此时 SJF 和 Bypass-one 的决策等价。
 - 受控组均等四个文本进入缓冲后才选择，最多放行一个。four_first 取最先进入缓冲的文本，four_sjf 取预测 gate 最短者，four_v2_one 使用同一 V2-post 规则且允许拒绝全部候选。若 A 先就绪则立即按原顺序放行。该组用于隔离候选选择机制，不能把等待收集候选的结果当作即时调度收益。
 - 每次在 choice-* 新目录保存配置、源码摘要和 trials.jsonl。choices 记录进入决策时的候选序号。first_pool 为首次决策候选数分布，0 表示未触发。passes 为跨过 A 的请求数分布。按轮次和输入排列配对，W/T/L 按整体达标数比较，net_A/all 为 A 与整体达标数净差，same 含双方均未回填，both 为双方均触发决策的组数。未触发的组也计入总体分母。真实结果待服务器运行。
+
+
+### 2026-12-25 有限等待对照
+
+原四就绪组的 216 个样本中有 208 个文本组在首个文本准备好后 5 ms 内全部准备好。此数据仅用于选取探索性参数。执行 `python3 -u scripts/kvbackfill_choice.py --post-profile experiment_artifacts/post-uqi14vkw/profile.json --wait-ms 5 --seed 46 --rounds 3`，仅限空闲隔离栈。保留 --check 和 --smoke-only。不传 --wait-ms 沿用上一轮六策略。设为 0 表示立即决策。
+
+新六组包括 ordered、text_bypass、bypass_one、wait_sjf_one、wait_sjf_two、wait_kvbackfill。后三组在首个文本进入缓冲时启动一次单调时钟计时，四个候选到齐可提前触发。计时期间释放队列锁，A 就绪立即按序放行，ACK 已结束则停止新增回填。异步唤醒可能晚于目标，WAIT 输出实测首次决策等待 P95 和触发条件。错过首批的文本到达时直接重评，固定策略沿用同一数量上限。前三组没有采集候选快照，相关统计为 NA。
+
+按预计转发至首块时间升序，平局按准备序号。动态策略复用原 decide 与分长度 post 预算，每放行一次更新之前已放行工作量，再检查 A 和当前文本的 500 ms 首内容目标。预测约束不能保证实际达标。固定两条的 SJF 作为额外对照，检查动态策略在固定长度组合中是否退化为固定数量。以同轮同排列配对，报告 A、B、整体及 A P95，另看 passes 和 same。每次生成 window-* 目录，保留 config.json 和 trials.jsonl。真实结果待测。
