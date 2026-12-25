@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import os
+import math
 from pathlib import Path
 import random
 import subprocess
@@ -54,10 +55,17 @@ def frozen(path, kid):
     return model
 
 
-def schedule(seed=42):
+def schedule(seed=42, policies=POLICIES):
     rng = random.Random(seed)
     orders = list(itertools.permutations(LENGTHS))
     rng.shuffle(orders)
+    # Eight policies x three positions per policy across 24 permutations.
+    if len(policies) == 8:
+        shifts = list(range(8)) * 3
+        rng.shuffle(shifts)
+        for order, shift in zip(orders, shifts):
+            yield order, policies[shift:] + policies[:shift]
+        return
     positions = {n: list(range(len(POLICIES))) for n in LENGTHS}
     for shifts in positions.values():
         rng.shuffle(shifts)
@@ -72,8 +80,8 @@ def counts(row, deadline=500):
     return ok[0], dict(zip(row["lengths"], ok[1:])), sum(ok)
 
 
-def report(rows, folder):
-    groups = {p: {} for p in POLICIES}
+def report(rows, folder, policies=POLICIES):
+    groups = {p: {} for p in policies}
     for row in rows:
         if row["rep"]:
             order = tuple(row["lengths"])
@@ -106,8 +114,11 @@ def report(rows, folder):
     with (folder / "paired.csv").open("x", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["policy", "baseline", "B1", "B2", "B3", "B4", "delta_A", "delta_B", "delta_all"])
-        for p in ("kvbackfill", "kvbackfill_v2"):
-            for ref in ("bypass_one", "bypass_two", "text_bypass"):
+        for p in (name for name in policies if name.startswith("kvbackfill")):
+            refs = ["bypass_one", "bypass_two", "text_bypass"]
+            if p.endswith("_post"):
+                refs.append(p[:-5])
+            for ref in refs:
                 diff = []
                 for order, row in groups[p].items():
                     a, _, total = counts(row)
@@ -136,8 +147,21 @@ async def main(args):
     local = json.loads((Path(os.environ["KVBACKFILL_AUDIT_DIR"]) / "local.json").read_text())
     if (local["blocks"], local["payload_bytes"]) != (4, 56*1024**2):
         raise ValueError("Expected audited 56 MiB document")
-    path = previous(root, args.history)
+    profile_path = getattr(args, "post_profile", None)
+    extra = json.loads(profile_path.read_text()) if profile_path else None
+    policies = POLICIES + (("kvbackfill_post", "kvbackfill_v2_post") if extra else ())
+    history = args.history or (Path(extra["history"]) if extra else None)
+    path = previous(root, history)
     model = frozen(path, local["kid"])
+    if profile_path:
+        if (not extra or extra["kid"] != local["kid"] or extra["deadline_ms"] != 500
+                or json.loads(json.dumps(model)) != extra["model"]):
+            raise ValueError("Document, deadline or history differs from the frozen pilot")
+        table = {int(n): v for n, v in extra["post_by_length"].items()}
+        if set(table) != set(LENGTHS) or any(not math.isfinite(v) or v <= 0 for v in table.values()):
+            raise ValueError("Invalid service budget table")
+        adjusted = dict(model, post_by_length=table)
+        print("POST_MS", table)
     print("HISTORY", path)
     print("PROFILE", model)
     if args.check:
@@ -147,9 +171,9 @@ async def main(args):
     os.environ.update(PREPARE_CONCURRENCY="8", READY_CONCURRENCY="8", PROXY_TEXT_BYPASS_MAX_PER_FLUSH="1")
     folder = Path(tempfile.mkdtemp(prefix="mixed-", dir=root))
     print("OUTPUT", folder)
-    plan = [(LENGTHS[::-1], POLICIES), (LENGTHS, POLICIES[::-1])]
+    plan = [(LENGTHS[::-1], policies), (LENGTHS, policies[::-1])]
     if not args.smoke_only:
-        plan.extend(schedule())
+        plan.extend(schedule(policies=policies))
     files = [Path(__file__), Path(pilot.__file__), Path(sweep.__file__), ROOT/"proxy/queue/manager.py"]
     commit = os.getenv("KVBACKFILL_REVISION")
     if not commit:
@@ -159,14 +183,18 @@ async def main(args):
             commit = "unavailable"
     config = dict(history=str(path.resolve()), model=model, deadline_ms=500, seed=42, revision=commit,
                   sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
-                  schedule=plan, smoke_blocks=2)
+                  schedule=plan, smoke_blocks=2, post_profile=extra)
     (folder/"config.json").write_text(json.dumps(config, indent=2))
     rows = []
-    for block, (order, policies) in enumerate(plan):
-        for policy in policies:
+    for block, (order, rotation) in enumerate(plan):
+        for policy in rotation:
             row = dict(rep=max(0, block-1), lengths=order, count=4, policy=policy, kid=local["kid"],
                        rid=9400000 + 10*len(rows), tags=[], usage={}, decisions=[])
-            hook = pilot.controller(row, model, 500) if policy in ("kvbackfill","kvbackfill_v2","bypass_two") else None
+            variant = policy.endswith("_post")
+            base = policy[:-5] if variant else policy
+            row["admission_policy"] = base
+            selected = adjusted if variant else model
+            hook = pilot.controller(row, selected, 500) if base in ("kvbackfill","kvbackfill_v2","bypass_two") else None
             try:
                 await sweep.trial(q, local, row, fetch, metrics, admission=hook)
                 validate(row, hook)
@@ -181,14 +209,15 @@ async def main(args):
             finally:
                 with (folder/"trials.jsonl").open("a") as f:
                     print(json.dumps(row, default=str), file=f)
-        print("PROGRESS", f"{len(rows)}/{6*len(plan)}", flush=True)
+        print("PROGRESS", f"{len(rows)}/{len(policies)*len(plan)}", flush=True)
     if not args.smoke_only:
-        report(rows, folder)
+        report(rows, folder, policies)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", type=Path, help="previous lengths directory, default latest completed")
+    parser.add_argument("--post-profile", type=Path, help="add both variants with frozen length budgets")
     flags = parser.add_mutually_exclusive_group()
     flags.add_argument("--check", action="store_true", help="validate profile without inference")
     flags.add_argument("--smoke-only", action="store_true", help="only two unscored orders")
