@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import secrets
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -83,6 +84,33 @@ async def replay(manager,tasks,offsets):
     await asyncio.gather(*(sweep.hol.consume(manager,t) for t in tasks))
 
 
+async def timed_replay(q, manager, tasks, row):
+    if not row["preclient"]:
+        return await replay(manager, tasks, row["offsets"])
+    # Single isolated burst. Move only construction outside the arrival clock.
+    # No connection is made here. The manager still performs the POST and close.
+    start = time.perf_counter()
+    client = q.httpx.AsyncClient(timeout=manager._http_timeout_s)
+    row["client_init_ms"] = round(1000*(time.perf_counter()-start), 3)
+    calls = 0
+
+    def supply(*, timeout):
+        nonlocal calls
+        calls += 1
+        if calls != 1 or timeout != manager._http_timeout_s:
+            raise RuntimeError("Unexpected KV HTTP client usage")
+        return client
+
+    try:
+        with patch.object(q, "httpx", SimpleNamespace(AsyncClient=supply)):
+            await replay(manager, tasks, row["offsets"])
+        if calls != 1:
+            raise RuntimeError("Prebuilt client was not used")
+    finally:
+        if not client.is_closed:
+            await client.aclose()
+
+
 async def execute(q,local,row,model,texts,tags,fetch,counters):
     payload = dict(zip(tags,texts))
     stream = iter(tags)
@@ -92,7 +120,7 @@ async def execute(q,local,row,model,texts,tags,fetch,counters):
     try:
         with patch.object(sweep,"secrets",SimpleNamespace(token_hex=lambda size: next(stream))), \
              patch.object(sweep,"size_context",context), \
-             patch.object(sweep,"workload",lambda m,t:replay(m,t,row["offsets"])):
+             patch.object(sweep,"workload",lambda m,t:timed_replay(q,m,t,row)):
             await sweep.trial(q,local,row,fetch,counters,admission=hook)
     finally:
         if hook:
@@ -121,11 +149,15 @@ def report(rows):
                     for n,t in zip(r["lengths"],r["traces"][1:]) if n>2048]
             errors = [abs(x-y) for r in batch for x,y in zip(r["actual"],r["offsets"])]
             m.update(long_ok=sum(v is not None and v<=500 for v in long),long_n=len(long),
-                     arrival_error_p95=mix.slo.quantiles(errors)[3])
+                     arrival_error_p95=mix.slo.quantiles(errors)[3],
+                     arrival_error_max=max(errors),
+                     client_init_p50=mix.slo.quantiles([r.get("client_init_ms") for r in batch])[0],
+                     ack_p50=mix.slo.quantiles([r["stats"]["ack"] for r in batch])[0])
             results[mode+"_"+arm] = m
             print("RESULT",mode,arm,"A/B/all",m["A"],m["B"],m["all_ok"],"/",m["n"],
                   "pct",m["pct"],"A95",m["A_p95_ms"],"B>2048",m["long_ok"],"/",len(long),
-                  "arrival_err95",m["arrival_error_p95"])
+                  "arrival_err95/max",m["arrival_error_p95"],m["arrival_error_max"],
+                  "init50/ack50",m["client_init_p50"],m["ack_p50"])
     return results
 
 
@@ -171,6 +203,7 @@ async def main(args):
     folder = Path(tempfile.mkdtemp(prefix="nq-smoke-" if args.smoke else "nq-",dir=ROOT))
     print("OUTPUT",folder,flush=True)
     cfg = dict(seed=args.seed,run=run,plan=plan,lengths=lengths,profile=extra,head=head,
+               preclient=args.preclient,smoke=args.smoke,
                margin=sup.MARGIN,wait=sup.WAIT,arms=ARMS,
                hashes={k:hashlib.sha256(v.encode()).hexdigest() for k,v in docs.items()},
                script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
@@ -181,7 +214,7 @@ async def main(args):
             policy,wait,margin = sup.settings(arm)
             row = dict(rep=rep,mode=mode,docs=ids,offsets=offsets,deadline_ms=500,count=len(ids),
                        lengths=[lengths[k] for k in ids],policy=policy,arm=arm,margin_ms=margin,
-                       wait_ms=wait,kid=local["kid"],timer_only=True,
+                       wait_ms=wait,kid=local["kid"],timer_only=True,preclient=args.preclient,
                        guard_cap=2 if arm=="timer_guard2" else None,
                        rid=9900000+10*len(rows),tags=[],usage={},decisions=[])
             tags = [tag(run,block,ARMS.index(arm),i) for i in range(len(ids))]
@@ -206,6 +239,8 @@ if __name__=="__main__":
     parser.add_argument("--audit",type=Path,default=ROOT/"iws-audit-3ppgc5sy")
     parser.add_argument("--profile",type=Path,default=ROOT/"post-uqi14vkw/profile.json")
     parser.add_argument("--seed",type=int,default=57)
+    parser.add_argument("--preclient",action="store_true",
+                        help="Construct one KV HTTP client per group before replay; keep frozen budgets")
     flags = parser.add_mutually_exclusive_group()
     flags.add_argument("--smoke",action="store_true")
     flags.add_argument("--run",action="store_true")
